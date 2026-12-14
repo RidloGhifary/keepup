@@ -10,7 +10,7 @@ use crate::checker::alerting::{format_slack_default, render_custom_template};
 /// and :rotating_light: icons, monitor name, response time, and outage duration)
 /// unless `use_default` is false and a non-empty `custom_template` is provided.
 pub async fn send(
-    client: &Client,
+    _client: &Client,
     webhook_url: &str,
     payload: &AlertPayload,
     use_default: bool,
@@ -27,12 +27,16 @@ pub async fn send(
         }
     };
 
-    let resp = client.post(webhook_url).json(&body).send().await?;
+    let resp = crate::net_guard::webhook_http_client()
+        .post(webhook_url)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| anyhow::anyhow!("{}", e.without_url()))?;
 
     if !resp.status().is_success() {
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        anyhow::bail!("Slack webhook returned {status}: {text}");
+        anyhow::bail!("Slack webhook returned HTTP {}", status.as_u16());
     }
 
     Ok(())

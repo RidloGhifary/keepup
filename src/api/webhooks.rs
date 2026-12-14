@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::time::Duration;
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -34,8 +33,15 @@ pub async fn create_webhook(
     Json(payload): Json<CreateWebhookRequest>,
 ) -> Result<(StatusCode, Json<Webhook>), AppError> {
     payload.validate()?;
+    crate::net_guard::validate_outbound_url(
+        &payload.url,
+        state.config.allow_private_targets,
+        false,
+    )
+    .await
+    .map_err(AppError::BadRequest)?;
 
-    let created = webhooks::create_webhook(&state.db, payload)
+    let created = webhooks::create_webhook(&state.write_db, payload)
         .await
         .map_err(AppError::from)?;
     Ok((StatusCode::CREATED, Json(created)))
@@ -50,8 +56,17 @@ pub async fn update_webhook(
     Json(payload): Json<UpdateWebhookRequest>,
 ) -> Result<Json<Webhook>, AppError> {
     payload.validate()?;
+    if let Some(ref url) = payload.url {
+        crate::net_guard::validate_outbound_url(
+            url,
+            state.config.allow_private_targets,
+            false,
+        )
+        .await
+        .map_err(AppError::BadRequest)?;
+    }
 
-    let updated = webhooks::update_webhook(&state.db, &id, payload).await?;
+    let updated = webhooks::update_webhook(&state.write_db, &id, payload).await?;
     Ok(Json(updated))
 }
 
@@ -62,15 +77,16 @@ pub async fn delete_webhook(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, AppError> {
-    webhooks::delete_webhook(&state.db, &id).await?;
+    webhooks::delete_webhook(&state.write_db, &id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 /// `POST /api/webhooks/test`
 ///
 /// Dispatches a sample notification payload using client-provided configuration.
-/// Uses a 5-second timeout to prevent request hanging.
+/// Uses a 10-second timeout to prevent request hanging.
 pub async fn test_webhook_direct(
+    State(state): State<Arc<AppState>>,
     Json(payload): Json<TestWebhookRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     if let Err(err) = payload.validate() {
@@ -80,18 +96,17 @@ pub async fn test_webhook_direct(
         ));
     }
 
-    let client = match reqwest::ClientBuilder::new()
-        .timeout(Duration::from_secs(5))
-        .build()
+    if let Err(err) = crate::net_guard::validate_outbound_url(
+        &payload.url,
+        state.config.allow_private_targets,
+        true,
+    )
+    .await
     {
-        Ok(c) => c,
-        Err(e) => {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": format!("Failed to create HTTP client: {e}") })),
-            ));
-        }
-    };
+        return Err((StatusCode::BAD_REQUEST, Json(json!({ "error": err }))));
+    }
+
+    let client = crate::net_guard::webhook_http_client();
 
     let test_payload = AlertPayload {
         monitor_id: Some("test-monitor-001".to_string()),
@@ -114,15 +129,15 @@ pub async fn test_webhook_direct(
 
     let dispatch_res = match payload.provider.to_lowercase().as_str() {
         "discord" => {
-            notifier::discord::send(&client, &payload.url, &test_payload, use_default, template)
+            notifier::discord::send(client, &payload.url, &test_payload, use_default, template)
                 .await
         }
         "slack" => {
-            notifier::slack::send(&client, &payload.url, &test_payload, use_default, template)
+            notifier::slack::send(client, &payload.url, &test_payload, use_default, template)
                 .await
         }
         "generic" | "generic_webhook" => {
-            notifier::generic::send(&client, &payload.url, &test_payload, use_default, template)
+            notifier::generic::send(client, &payload.url, &test_payload, use_default, template)
                 .await
         }
         other => Err(anyhow::anyhow!("Unsupported webhook provider '{other}'")),
@@ -159,18 +174,17 @@ pub async fn test_webhook(
         }
     };
 
-    let client = match reqwest::ClientBuilder::new()
-        .timeout(Duration::from_secs(5))
-        .build()
+    if let Err(err) = crate::net_guard::validate_outbound_url(
+        &webhook.url,
+        state.config.allow_private_targets,
+        true,
+    )
+    .await
     {
-        Ok(c) => c,
-        Err(e) => {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": format!("Failed to create HTTP client: {e}") })),
-            ));
-        }
-    };
+        return Err((StatusCode::BAD_REQUEST, Json(json!({ "error": err }))));
+    }
+
+    let client = crate::net_guard::webhook_http_client();
 
     let test_payload = AlertPayload {
         monitor_id: Some("test-monitor-001".to_string()),
@@ -193,15 +207,15 @@ pub async fn test_webhook(
 
     let dispatch_res = match webhook.provider.to_lowercase().as_str() {
         "discord" => {
-            notifier::discord::send(&client, &webhook.url, &test_payload, use_default, template)
+            notifier::discord::send(client, &webhook.url, &test_payload, use_default, template)
                 .await
         }
         "slack" => {
-            notifier::slack::send(&client, &webhook.url, &test_payload, use_default, template)
+            notifier::slack::send(client, &webhook.url, &test_payload, use_default, template)
                 .await
         }
         "generic" | "generic_webhook" => {
-            notifier::generic::send(&client, &webhook.url, &test_payload, use_default, template)
+            notifier::generic::send(client, &webhook.url, &test_payload, use_default, template)
                 .await
         }
         other => Err(anyhow::anyhow!("Unsupported webhook provider '{other}'")),
