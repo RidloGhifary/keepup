@@ -39,7 +39,8 @@ fn cache_control_for(path: &str) -> &'static str {
 pub async fn status_page_handler(State(state): State<Arc<AppState>>, uri: Uri) -> Response {
     let raw_path = uri.path();
     let sub = raw_path.strip_prefix("/status/").unwrap_or("");
-    if !sub.is_empty() {
+    let is_html = sub.ends_with(".html") || sub.ends_with(".htm");
+    if !sub.is_empty() && !is_html {
         if let Some(file) = Assets::get(sub) {
             let mime_type = guess_mime(sub);
             return Response::builder()
@@ -70,22 +71,20 @@ pub async fn status_page_handler(State(state): State<Arc<AppState>>, uri: Uri) -
         .await
         .unwrap_or(None);
 
-    if slug != "default" {
-        if let Some(ref page) = page_opt {
-            if page.is_public == 0 {
-                return Response::builder()
-                    .status(StatusCode::NOT_FOUND)
-                    .header(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"))
-                    .body(Body::from("404 Not Found"))
-                    .unwrap_or_else(|_| StatusCode::NOT_FOUND.into_response());
-            }
-        } else {
+    if let Some(ref page) = page_opt {
+        if page.is_public == 0 {
             return Response::builder()
                 .status(StatusCode::NOT_FOUND)
                 .header(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"))
                 .body(Body::from("404 Not Found"))
                 .unwrap_or_else(|_| StatusCode::NOT_FOUND.into_response());
         }
+    } else if slug != "default" {
+        return Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .header(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"))
+            .body(Body::from("404 Not Found"))
+            .unwrap_or_else(|_| StatusCode::NOT_FOUND.into_response());
     }
 
     let allow_indexing = page_opt.as_ref().map(|p| p.allow_indexing).unwrap_or(true);
@@ -222,10 +221,13 @@ pub async fn static_handler(
     let target_file = match path {
         "" | "index.html" => {
             // Require authentication for the admin dashboard
+            let epoch = state
+                .session_epoch
+                .load(std::sync::atomic::Ordering::Relaxed);
             let is_authenticated = jar
                 .get(SESSION_COOKIE_NAME)
-                .map(|c| validate_jwt(c.value(), &state.config.jwt_secret).is_ok())
-                .unwrap_or(false);
+                .and_then(|c| validate_jwt(c.value(), &state.config.jwt_secret).ok())
+                .is_some_and(|claims| claims.ver == epoch);
 
             if !is_authenticated {
                 return Redirect::to("/login.html").into_response();
@@ -234,10 +236,13 @@ pub async fn static_handler(
         }
         "login" | "login.html" => {
             // If already authenticated, redirect directly to dashboard
+            let epoch = state
+                .session_epoch
+                .load(std::sync::atomic::Ordering::Relaxed);
             let is_authenticated = jar
                 .get(SESSION_COOKIE_NAME)
-                .map(|c| validate_jwt(c.value(), &state.config.jwt_secret).is_ok())
-                .unwrap_or(false);
+                .and_then(|c| validate_jwt(c.value(), &state.config.jwt_secret).ok())
+                .is_some_and(|claims| claims.ver == epoch);
 
             if is_authenticated {
                 return Redirect::to("/").into_response();
@@ -246,7 +251,19 @@ pub async fn static_handler(
         }
         "docs" | "docs.html" => "docs.html",
         "landing" | "landing.html" => "landing.html",
-        "modal" | "modal.html" => "modal.html",
+        "modal" | "modal.html" => {
+            let epoch = state
+                .session_epoch
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let is_authenticated = jar
+                .get(SESSION_COOKIE_NAME)
+                .and_then(|c| validate_jwt(c.value(), &state.config.jwt_secret).ok())
+                .is_some_and(|claims| claims.ver == epoch);
+            if !is_authenticated {
+                return Redirect::to("/login.html").into_response();
+            }
+            "modal.html"
+        }
         "favicon.ico" => "favicon.svg",
         other => other,
     };

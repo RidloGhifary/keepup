@@ -7,6 +7,7 @@ mod db;
 mod diagnostics;
 mod error;
 mod middleware;
+mod net_guard;
 mod notifier;
 mod ui;
 
@@ -18,7 +19,9 @@ static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 #[export_name = "malloc_conf"]
 pub static MALLOC_CONF: &[u8] = b"prof:true,prof_active:true\0";
 
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::http::{header, Method};
 use clap::Parser;
@@ -52,6 +55,24 @@ pub struct AppState {
     pub http_client: Client,
     pub reload_tx: tokio::sync::broadcast::Sender<String>,
     pub status_cache: crate::api::public::PublicStatusCache,
+    pub session_epoch: Arc<AtomicU64>,
+}
+
+fn is_allowed_local_origin(origin: &str) -> bool {
+    let rest = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"));
+    let Some(host_port) = rest else {
+        return false;
+    };
+    match host_port.split_once(':') {
+        Some((host, port)) => {
+            (host == "localhost" || host == "127.0.0.1")
+                && !port.is_empty()
+                && port.chars().all(|c| c.is_ascii_digit())
+        }
+        None => host_port == "localhost" || host_port == "127.0.0.1",
+    }
 }
 
 #[tokio::main]
@@ -89,12 +110,17 @@ async fn main() -> anyhow::Result<()> {
     // Create broadcast channel for monitor reload notifications.
     let (reload_tx, reload_rx) = tokio::sync::broadcast::channel::<String>(100);
 
-    // Build shared HTTP client for health checks.
+    // Build shared HTTP client for health checks (bounded timeout + SSRF redirect policy).
     let http_client = Client::builder()
         .user_agent("KeepUp-Monitor/1.0")
+        .timeout(Duration::from_secs(30))
+        .redirect(net_guard::redirect_policy(config.allow_private_targets))
         .build()?;
 
     let status_cache = crate::api::public::PublicStatusCache::default();
+    let session_epoch = Arc::new(AtomicU64::new(
+        api::auth::load_session_epoch(&read_pool).await,
+    ));
 
     // Build shared state.
     let state = Arc::new(AppState {
@@ -104,6 +130,7 @@ async fn main() -> anyhow::Result<()> {
         http_client: http_client.clone(),
         reload_tx,
         status_cache: status_cache.clone(),
+        session_epoch,
     });
 
     // Spawn the background health-check scheduler with reload receiver.
@@ -133,11 +160,10 @@ async fn main() -> anyhow::Result<()> {
             header::COOKIE,
         ])
         .allow_origin(AllowOrigin::predicate(|origin, _| {
-            let origin_bytes = origin.as_bytes();
-            origin_bytes.starts_with(b"http://localhost")
-                || origin_bytes.starts_with(b"http://127.0.0.1")
-                || origin_bytes.starts_with(b"https://localhost")
-                || origin_bytes.starts_with(b"https://127.0.0.1")
+            origin
+                .to_str()
+                .map(is_allowed_local_origin)
+                .unwrap_or(false)
         }))
         .allow_credentials(true);
 

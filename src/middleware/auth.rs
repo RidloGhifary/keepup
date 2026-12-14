@@ -42,10 +42,17 @@ pub async fn require_auth(
             .into_response();
     };
 
-    // 2. Validate JWT signature and expiration
+    // 2. Validate JWT signature, expiration, and session epoch
     match validate_jwt(&token, &state.config.jwt_secret) {
-        Ok(_) => next.run(req).await,
-        Err(_) => (
+        Ok(claims)
+            if claims.ver
+                == state
+                    .session_epoch
+                    .load(std::sync::atomic::Ordering::Relaxed) =>
+        {
+            next.run(req).await
+        }
+        Ok(_) | Err(_) => (
             StatusCode::UNAUTHORIZED,
             Json(json!({
                 "error": "Session expired or invalid. Please log in again.",
