@@ -1270,7 +1270,7 @@ async function openMonitorDetailModal(id) {
 
   try {
     const fetchFn = window.apiFetch || window.fetch;
-    const res = await fetchFn(`/api/admin/monitors/${encodeURIComponent(id)}/details`, {
+    const res = await fetchFn(`/api/public/monitors/${encodeURIComponent(id)}/details`, {
       credentials: 'include',
     });
 
@@ -1511,7 +1511,7 @@ async function triggerDetailPing() {
     }
 
     // Refresh telemetry immediately
-    const detailsRes = await fetchFn(`/api/admin/monitors/${encodeURIComponent(currentDetailMonitorId)}/details`, {
+    const detailsRes = await fetchFn(`/api/public/monitors/${encodeURIComponent(currentDetailMonitorId)}/details`, {
       credentials: 'include',
     });
     if (detailsRes.ok) {
