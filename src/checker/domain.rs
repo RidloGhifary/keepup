@@ -116,6 +116,17 @@ pub fn parse_rdap_expiration(value: &serde_json::Value) -> Option<String> {
     None
 }
 
+/// Convert a signed duration into integer days remaining using ceiling for future dates
+/// so an asset expiring in 23h59m reports `1` day instead of `0` (expired).
+pub fn days_remaining_from_duration(duration: chrono::Duration) -> i64 {
+    let secs = duration.num_seconds();
+    if secs > 0 {
+        (secs + 86_399) / 86_400
+    } else {
+        secs / 86_400
+    }
+}
+
 /// Calculates the integer difference in days between the parsed expiration timestamp and `now`.
 pub fn calculate_days_remaining(
     expires_at_str: &str,
@@ -130,7 +141,7 @@ pub fn calculate_days_remaining(
         })?;
 
     let duration = expires_at.signed_duration_since(now);
-    Ok((expires_at, duration.num_days()))
+    Ok((expires_at, days_remaining_from_duration(duration)))
 }
 
 /// Query `https://rdap.org/domain/<apex_domain>` using the shared HTTP client,
@@ -172,9 +183,10 @@ pub async fn check_domain_expiration(
             return Err(format!("RDAP returned HTTP {status}"));
         }
 
-        let value: serde_json::Value = resp
-            .json()
+        let body_bytes = crate::net_guard::read_bounded_bytes(resp, 256 * 1024)
             .await
+            .map_err(|e| format!("Failed to read RDAP payload: {}", e.without_url()))?;
+        let value: serde_json::Value = serde_json::from_slice(&body_bytes)
             .map_err(|e| format!("Failed to parse RDAP JSON: {e}"))?;
 
         let expires_str = parse_rdap_expiration(&value)
@@ -205,7 +217,7 @@ pub async fn check_domain_expiration(
                     Ok(DomainExpiryInfo {
                         domain: apex_domain,
                         expires_at: whois_dt.to_rfc3339(),
-                        days_remaining: duration.num_days(),
+                        days_remaining: days_remaining_from_duration(duration),
                     })
                 }
                 Err(whois_err) => {
