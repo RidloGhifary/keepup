@@ -183,6 +183,18 @@ pub async fn create(
             "HTTP Monitor URL must start with http:// or https://".to_string(),
         ));
     }
+    if check_type == "http" {
+        crate::net_guard::validate_outbound_url(
+            &target_url,
+            state.config.allow_private_targets,
+            false,
+        )
+        .await
+        .map_err(AppError::BadRequest)?;
+    } else {
+        crate::net_guard::validate_host_target(&target_url, state.config.allow_private_targets)
+            .map_err(AppError::BadRequest)?;
+    }
     if let Some(port) = body.port {
         if !(1..=65535).contains(&port) {
             return Err(AppError::BadRequest(
@@ -198,6 +210,14 @@ pub async fn create(
             )));
         }
     }
+    crate::api::dto::validate_monitor_limits(
+        Some(body.check_interval_secs),
+        Some(body.timeout_secs),
+        Some(body.max_retries),
+        Some(body.domain_warning_days),
+        Some(body.ssl_warning_days),
+        Some(body.expiry_threshold_days),
+    )?;
     let http_options = crate::checker::HttpOptions {
         method: body.http_method.clone(),
         headers_json: body.http_headers_json.clone(),
@@ -258,7 +278,7 @@ pub async fn create(
     .bind(body.follow_redirects as i32)
     .bind(body.ignore_tls_errors as i32)
     .bind(body.degraded_threshold_ms)
-    .execute(&state.db)
+    .execute(&state.write_db)
     .await?;
 
     // Bind notification channels: explicitly selected or defaults if omitted
@@ -273,9 +293,12 @@ pub async fn create(
             .collect(),
     };
     if !channel_ids_to_assign.is_empty() {
-        let _ =
-            crate::db::notifications::set_monitor_channels(&state.db, &id, &channel_ids_to_assign)
-                .await;
+        let _ = crate::db::notifications::set_monitor_channels(
+            &state.write_db,
+            &id,
+            &channel_ids_to_assign,
+        )
+        .await;
     }
 
     let row = sqlx::query_as::<_, MonitorRow>(
@@ -306,7 +329,7 @@ pub async fn delete(
 ) -> Result<StatusCode, AppError> {
     let result = sqlx::query("DELETE FROM monitors WHERE id = ?")
         .bind(&id)
-        .execute(&state.db)
+        .execute(&state.write_db)
         .await?;
 
     if result.rows_affected() == 0 {
@@ -315,7 +338,7 @@ pub async fn delete(
 
     sqlx::query("DELETE FROM check_logs WHERE monitor_id = ?")
         .bind(&id)
-        .execute(&state.db)
+        .execute(&state.write_db)
         .await?;
 
     state.status_cache.invalidate(None).await;

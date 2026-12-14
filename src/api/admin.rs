@@ -1,9 +1,10 @@
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+#[cfg(test)]
+use axum::extract::ConnectInfo;
+use axum::http::StatusCode;
 use axum::Json;
-use axum_extra::extract::cookie::CookieJar;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tracing::info;
@@ -27,11 +28,32 @@ pub async fn update_monitor(
 ) -> Result<Json<Monitor>, AppError> {
     payload.validate()?;
 
-    if let Some(ref channel_ids) = payload.channel_ids {
-        let _ = crate::db::notifications::set_monitor_channels(&state.db, &id, channel_ids).await;
+    let existing = monitors::get_monitor_by_id(&state.db, &id).await?;
+    let effective_type = payload
+        .check_type
+        .as_deref()
+        .map(|t| t.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| existing.check_type.to_ascii_lowercase());
+    if let Some(ref raw_url) = payload.url {
+        if effective_type == "http" || effective_type.is_empty() {
+            crate::net_guard::validate_outbound_url(
+                raw_url,
+                state.config.allow_private_targets,
+                false,
+            )
+            .await
+            .map_err(AppError::BadRequest)?;
+        } else {
+            crate::net_guard::validate_host_target(raw_url, state.config.allow_private_targets)
+                .map_err(AppError::BadRequest)?;
+        }
     }
 
-    let updated = monitors::update_monitor(&state.db, &id, payload).await?;
+    if let Some(ref channel_ids) = payload.channel_ids {
+        crate::db::notifications::set_monitor_channels(&state.write_db, &id, channel_ids).await?;
+    }
+
+    let updated = monitors::update_monitor(&state.write_db, &id, payload).await?;
 
     // Signal the background scheduler to re-arm the monitor interval immediately.
     if let Err(err) = state.reload_tx.send(id.clone()) {
@@ -195,39 +217,12 @@ pub struct MonitorDetailResponse {
     pub logs: Vec<DetailCheckLog>,
 }
 
-/// `GET /api/admin/monitors/:id/details`
-///
-/// Fetches deep-dive diagnostic telemetry, SLA percentages, latency stats, and 50 recent check logs.
-/// For public monitors, unauthenticated access is permitted. For private monitors, authentication is required.
+/// `GET /api/admin/monitors/:id/details` (protected by `require_auth`).
 pub async fn get_monitor_details(
     State(state): State<Arc<AppState>>,
-    jar: CookieJar,
-    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<MonitorDetailResponse>, AppError> {
     let monitor = monitors::get_monitor_by_id(&state.db, &id).await?;
-
-    // If monitor is private (is_public == 0), require valid admin authentication
-    if monitor.is_public == 0 {
-        let has_cookie_auth = jar
-            .get(crate::api::auth::SESSION_COOKIE_NAME)
-            .and_then(|c| crate::api::auth::validate_jwt(c.value(), &state.config.jwt_secret).ok())
-            .is_some();
-
-        let has_bearer_auth = headers
-            .get(axum::http::header::AUTHORIZATION)
-            .and_then(|h| h.to_str().ok())
-            .and_then(|h| h.strip_prefix("Bearer "))
-            .and_then(|t| crate::api::auth::validate_jwt(t, &state.config.jwt_secret).ok())
-            .is_some();
-
-        if !has_cookie_auth && !has_bearer_auth {
-            return Err(AppError::Unauthorized(
-                "Authentication required to view private monitor details".to_string(),
-            ));
-        }
-    }
-
     let slas = checks::get_uptime_slas(&state.db, &id).await?;
     let latency = checks::get_latency_percentiles(&state.db, &id, 24).await?;
     let hourly_latency = monitors::get_24h_latency_history(&state.db, &id).await?;
@@ -281,6 +276,81 @@ pub async fn get_monitor_details(
     }))
 }
 
+/// `GET /api/public/monitors/:id/details` — scrubbed public telemetry for active public monitors.
+pub async fn get_public_monitor_details(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<MonitorDetailResponse>, AppError> {
+    let monitor = monitors::get_monitor_by_id(&state.db, &id)
+        .await
+        .map_err(|e| match e {
+            AppError::NotFound(_) => AppError::NotFound("Monitor not found".to_string()),
+            other => other,
+        })?;
+
+    if monitor.is_public == 0 || monitor.is_active == 0 {
+        return Err(AppError::NotFound("Monitor not found".to_string()));
+    }
+
+    let slas = checks::get_uptime_slas(&state.db, &id).await?;
+    let latency = checks::get_latency_percentiles(&state.db, &id, 24).await?;
+    let hourly_latency = monitors::get_24h_latency_history(&state.db, &id).await?;
+    let mut logs = checks::get_recent_check_logs(&state.db, &id, 50).await?;
+
+    for log in &mut logs {
+        log.error_message = match log.error_message.as_deref() {
+            Some("MAINTENANCE") => Some("MAINTENANCE".to_string()),
+            _ if log.is_up => None,
+            _ => Some("Check failed".to_string()),
+        };
+        log.ssl_serial_number = None;
+        log.caa_details = None;
+    }
+
+    let info = MonitorDetailInfo {
+        id: monitor.id.clone(),
+        name: monitor.name.clone(),
+        url: monitor.url.clone(),
+        method: monitor.http_method.clone(),
+        status: monitor.last_status.clone(),
+        is_active: true,
+        is_public: true,
+        check_interval_secs: monitor.check_interval_secs,
+        timeout_secs: monitor.timeout_secs,
+        check_domain_expiry: monitor.check_domain_expiry == 1,
+        domain_warning_days: 0,
+        domain_expires_at: monitor.domain_expires_at.clone(),
+        domain_days_remaining: monitor.domain_days_remaining,
+        check_ssl: monitor.check_ssl == 1,
+        ssl_warning_days: 0,
+        ssl_expires_at: monitor.ssl_expires_at.clone(),
+        ssl_days_remaining: monitor.ssl_days_remaining,
+        channel_ids: Vec::new(),
+        check_type: monitor.check_type.clone(),
+        port: monitor.port,
+        dns_record_type: monitor.dns_record_type.clone(),
+        dns_expected_value: None,
+        expiry_threshold_days: 0,
+        max_retries: 0,
+        current_consecutive_fails: 0,
+        ssl_issuer: monitor.ssl_issuer.clone(),
+        ssl_serial_number: None,
+        ssl_signature_algorithm: monitor.ssl_signature_algorithm.clone(),
+        ssl_sans: None,
+        ssl_issued_at: monitor.ssl_issued_at.clone(),
+        caa_status: monitor.caa_status.clone(),
+        caa_details: None,
+    };
+
+    Ok(Json(MonitorDetailResponse {
+        monitor: info,
+        slas,
+        latency,
+        hourly_latency,
+        logs,
+    }))
+}
+
 #[derive(Debug, Serialize)]
 pub struct PingResponse {
     pub status: String,
@@ -296,63 +366,46 @@ pub async fn ping_monitor(
     Path(id): Path<String>,
 ) -> Result<Json<PingResponse>, AppError> {
     let monitor = monitors::get_monitor_by_id(&state.db, &id).await?;
-
-    let http_options = monitor.http_options();
-    let result = crate::checker::execute_probe(
-        &state.http_client,
-        &monitor.check_type,
-        &monitor.url,
-        monitor.port,
-        monitor.dns_record_type.as_deref(),
-        monitor.dns_expected_value.as_deref(),
-        monitor.timeout_secs as u64,
-        Some(&http_options),
-    )
-    .await;
+    let timeout_secs = monitor.timeout_secs.clamp(1, 120) as u64;
 
     let is_expiry = monitor.check_type == "expiry";
     let is_http = (monitor.check_type.is_empty() || monitor.check_type == "http") && !is_expiry;
 
-    let mut domain_days = monitor.domain_days_remaining;
-    if (is_http && monitor.check_domain_expiry == 1) || is_expiry {
-        if let Ok(info) =
-            crate::checker::domain::check_domain_expiration(&state.http_client, &monitor.url).await
-        {
-            domain_days = Some(info.days_remaining as i32);
-            let _ = monitors::update_domain_expiry(
-                &state.db,
-                &monitor.id,
-                Some(&info.expires_at),
-                Some(info.days_remaining as i32),
-            )
-            .await;
-        }
-    }
+    let mut domain_days = if is_expiry { None } else { monitor.domain_days_remaining };
+    let mut ssl_days = if is_expiry { None } else { monitor.ssl_days_remaining };
+    let mut ssl_issuer = monitor.ssl_issuer.clone();
+    let mut ssl_serial_number = monitor.ssl_serial_number.clone();
+    let mut caa_status = monitor.caa_status.clone();
+    let mut caa_details = monitor.caa_details.clone();
 
-    let mut ssl_days = monitor.ssl_days_remaining;
-    if (is_http && monitor.check_ssl == 1) || is_expiry {
-        if let Ok(info) =
-            crate::checker::tls::check_ssl_expiration(&monitor.url, monitor.timeout_secs as u64)
-                .await
-        {
+    let mut result = if is_expiry {
+        let start = std::time::Instant::now();
+        let (ssl_res, domain_res) = tokio::join!(
+            crate::checker::tls::check_ssl_expiration(&monitor.url, timeout_secs),
+            crate::checker::domain::check_domain_expiration(&state.http_client, &monitor.url)
+        );
+
+        if let Ok(info) = ssl_res {
             ssl_days = Some(info.days_remaining as i32);
             let caa_res = crate::checker::caa::inspect_caa_records(
                 &monitor.url,
                 info.issuer_cn.as_deref(),
                 info.issuer_org.as_deref(),
                 &info.issuer_full,
-                monitor.timeout_secs as u64,
+                timeout_secs,
             )
             .await;
-
             let sans_str = if info.sans.is_empty() {
                 None
             } else {
                 Some(info.sans.join(", "))
             };
-
+            ssl_issuer = Some(info.issuer_full.clone());
+            ssl_serial_number = info.serial_number.clone();
+            caa_status = Some(caa_res.status.clone());
+            caa_details = Some(caa_res.details.clone());
             let _ = monitors::update_ssl_and_caa(
-                &state.db,
+                &state.write_db,
                 &monitor.id,
                 Some(&info.expires_at),
                 Some(info.days_remaining as i32),
@@ -366,67 +419,182 @@ pub async fn ping_monitor(
             )
             .await;
         }
-    }
 
-    if is_expiry {
+        if let Ok(info) = domain_res {
+            domain_days = Some(info.days_remaining as i32);
+            let _ = monitors::update_domain_expiry(
+                &state.write_db,
+                &monitor.id,
+                Some(&info.expires_at),
+                Some(info.days_remaining as i32),
+            )
+            .await;
+        }
+
+        let (is_up, error_msg) = crate::checker::expiry::evaluate_expiry_status(
+            ssl_days.map(i64::from),
+            domain_days.map(i64::from),
+            monitor.expiry_threshold_days,
+        );
+        crate::checker::http::CheckResult {
+            status_code: if is_up { Some(200) } else { None },
+            latency_ms: start.elapsed().as_millis() as i64,
+            is_up,
+            error_msg,
+        }
+    } else {
+        let http_options = monitor.http_options();
+        let res = crate::checker::execute_probe(
+            &state.http_client,
+            &monitor.check_type,
+            &monitor.url,
+            monitor.port,
+            monitor.dns_record_type.as_deref(),
+            monitor.dns_expected_value.as_deref(),
+            timeout_secs,
+            Some(&http_options),
+        )
+        .await;
+
+        if is_http && monitor.check_domain_expiry == 1 {
+            if let Ok(info) =
+                crate::checker::domain::check_domain_expiration(&state.http_client, &monitor.url)
+                    .await
+            {
+                domain_days = Some(info.days_remaining as i32);
+                let _ = monitors::update_domain_expiry(
+                    &state.write_db,
+                    &monitor.id,
+                    Some(&info.expires_at),
+                    Some(info.days_remaining as i32),
+                )
+                .await;
+            }
+        }
+
+        if is_http && monitor.check_ssl == 1 {
+            if let Ok(info) =
+                crate::checker::tls::check_ssl_expiration(&monitor.url, timeout_secs).await
+            {
+                ssl_days = Some(info.days_remaining as i32);
+                let caa_res = crate::checker::caa::inspect_caa_records(
+                    &monitor.url,
+                    info.issuer_cn.as_deref(),
+                    info.issuer_org.as_deref(),
+                    &info.issuer_full,
+                    timeout_secs,
+                )
+                .await;
+                let sans_str = if info.sans.is_empty() {
+                    None
+                } else {
+                    Some(info.sans.join(", "))
+                };
+                ssl_issuer = Some(info.issuer_full.clone());
+                ssl_serial_number = info.serial_number.clone();
+                caa_status = Some(caa_res.status.clone());
+                caa_details = Some(caa_res.details.clone());
+                let _ = monitors::update_ssl_and_caa(
+                    &state.write_db,
+                    &monitor.id,
+                    Some(&info.expires_at),
+                    Some(info.days_remaining as i32),
+                    info.issued_at.as_deref(),
+                    Some(&info.issuer_full),
+                    info.serial_number.as_deref(),
+                    info.signature_algorithm.as_deref(),
+                    sans_str.as_deref(),
+                    Some(&caa_res.status),
+                    Some(&caa_res.details),
+                )
+                .await;
+            }
+        }
+
+        res
+    };
+
+    let in_maintenance =
+        crate::db::maintenance::is_monitor_in_maintenance(&state.db, &monitor.id)
+            .await
+            .unwrap_or(false);
+
+    let (status_str, log_is_up, log_error) = if in_maintenance {
+        ("MAINTENANCE", true, Some("MAINTENANCE".to_string()))
+    } else if !result.is_up {
+        ("DOWN", false, result.error_msg.take())
+    } else {
         let min_days = match (ssl_days, domain_days) {
             (Some(s), Some(d)) => Some(s.min(d)),
             (Some(s), None) => Some(s),
             (None, Some(d)) => Some(d),
             (None, None) => None,
         };
-        let status_str = match min_days {
-            None => "DOWN",
-            Some(days) if days <= 0 => "DOWN",
-            Some(days) if days <= monitor.expiry_threshold_days => "DEGRADED",
-            _ => "UP",
-        };
-        let down_since = if status_str == "DOWN" {
-            Some(chrono::Utc::now().to_rfc3339())
+        let is_expiry_degraded = is_expiry
+            && min_days
+                .map(|d| d <= monitor.expiry_threshold_days)
+                .unwrap_or(false);
+        let is_ssl_degraded = is_http
+            && monitor.check_ssl == 1
+            && ssl_days.is_some_and(|d| d <= monitor.ssl_warning_days);
+        let is_caa_degraded = caa_status.as_deref() == Some("MISMATCH");
+        let is_latency_degraded = is_http
+            && monitor
+                .degraded_threshold_ms
+                .is_some_and(|threshold| result.latency_ms > i64::from(threshold));
+        if is_expiry_degraded || is_ssl_degraded || is_caa_degraded || is_latency_degraded {
+            ("DEGRADED", true, result.error_msg.take())
         } else {
-            None
-        };
-        let _ = monitors::update_monitor_status(
-            &state.db,
-            &monitor.id,
-            status_str,
-            down_since.as_deref(),
-        )
-        .await;
-    }
+            ("UP", true, result.error_msg.take())
+        }
+    };
 
-    // Persist check log to SQLite
+    // Persist check log to SQLite on write_db
     sqlx::query(
         r#"
-        INSERT INTO check_logs (monitor_id, status_code, latency_ms, response_time_ms, is_up, error_msg, checked_at, created_at, domain_days_remaining, ssl_days_remaining)
-        VALUES (?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'), ?, ?)
+        INSERT INTO check_logs (
+            monitor_id, status_code, latency_ms, response_time_ms, is_up, error_msg,
+            checked_at, created_at, domain_days_remaining, ssl_days_remaining,
+            ssl_issuer, ssl_serial_number, caa_status, caa_details
+        )
+        VALUES (?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'), ?, ?, ?, ?, ?, ?)
         "#,
     )
     .bind(&monitor.id)
     .bind(result.status_code)
     .bind(result.latency_ms)
     .bind(result.latency_ms)
-    .bind(result.is_up as i32)
-    .bind(&result.error_msg)
+    .bind(log_is_up as i32)
+    .bind(&log_error)
     .bind(domain_days)
     .bind(ssl_days)
-    .execute(&state.db)
+    .bind(ssl_issuer.as_deref())
+    .bind(ssl_serial_number.as_deref())
+    .bind(caa_status.as_deref())
+    .bind(caa_details.as_deref())
+    .execute(&state.write_db)
     .await?;
 
-    let is_latency_degraded = is_http
-        && monitor
-            .degraded_threshold_ms
-            .is_some_and(|threshold| result.latency_ms > i64::from(threshold));
-    let status_str = if !result.is_up { "DOWN" } else if is_latency_degraded { "DEGRADED" } else { "UP" };
     let down_since = if status_str == "DOWN" {
-        Some(chrono::Utc::now().to_rfc3339())
+        Some(
+            monitor
+                .down_since
+                .clone()
+                .unwrap_or_else(|| chrono::Utc::now().to_rfc3339()),
+        )
     } else {
         None
     };
 
-    let _ =
-        monitors::update_monitor_status(&state.db, &monitor.id, status_str, down_since.as_deref())
-            .await;
+    let _ = monitors::update_monitor_status(
+        &state.write_db,
+        &monitor.id,
+        status_str,
+        down_since.as_deref(),
+    )
+    .await;
+
+    state.status_cache.invalidate(None).await;
 
     info!(
         monitor_id = %monitor.id,
@@ -459,7 +627,7 @@ pub struct BulkMonitorActionResponse {
 pub async fn pause_all_monitors(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<BulkMonitorActionResponse>, AppError> {
-    let updated = monitors::pause_all_monitors(&state.db).await?;
+    let updated = monitors::pause_all_monitors(&state.write_db).await?;
     let (global_state, active, total) = monitors::get_global_monitoring_state(&state.db).await?;
 
     info!(
@@ -483,75 +651,22 @@ pub async fn pause_all_monitors(
 
 /// `POST /api/admin/monitors/resume-all`
 ///
-/// Re-enables active health checks across all monitors and triggers immediate out-of-band checks.
+/// Re-enables active health checks across all monitors and signals the scheduler.
 pub async fn resume_all_monitors(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<BulkMonitorActionResponse>, AppError> {
-    let updated = monitors::resume_all_monitors(&state.db).await?;
+    let updated = monitors::resume_all_monitors(&state.write_db).await?;
     let (global_state, active, total) = monitors::get_global_monitoring_state(&state.db).await?;
 
-    // Instantly trigger an out-of-band synthetic evaluation check for all targets
-    let all_monitors = monitors::get_all_monitors(&state.db)
-        .await
-        .unwrap_or_default();
-    for monitor in all_monitors {
-        let _ = state.reload_tx.send(monitor.id.clone());
-
-        let pool = state.db.clone();
-        let client = state.http_client.clone();
-        tokio::spawn(async move {
-            let http_options = monitor.http_options();
-            let res = crate::checker::execute_probe(
-                &client,
-                &monitor.check_type,
-                &monitor.url,
-                monitor.port,
-                monitor.dns_record_type.as_deref(),
-                monitor.dns_expected_value.as_deref(),
-                monitor.timeout_secs as u64,
-                Some(&http_options),
-            )
-            .await;
-            let is_up = res.is_up;
-            let is_degraded = is_up
-                && monitor.check_type.eq_ignore_ascii_case("http")
-                && monitor.degraded_threshold_ms.is_some_and(|threshold| res.latency_ms > i64::from(threshold));
-            let status_str = if !is_up { "DOWN" } else if is_degraded { "DEGRADED" } else { "UP" };
-            let now_rfc3339 = chrono::Utc::now().to_rfc3339();
-            let down_since = if status_str == "DOWN" {
-                Some(now_rfc3339.as_str())
-            } else {
-                None
-            };
-
-            let _ = sqlx::query(
-                r#"
-                INSERT INTO check_logs (monitor_id, status_code, latency_ms, response_time_ms, is_up, error_msg, checked_at, created_at, domain_days_remaining, ssl_days_remaining)
-                VALUES (?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'), ?, ?)
-                "#,
-            )
-            .bind(&monitor.id)
-            .bind(res.status_code)
-            .bind(res.latency_ms)
-            .bind(res.latency_ms)
-            .bind(is_up as i32)
-            .bind(&res.error_msg)
-            .bind(monitor.domain_days_remaining)
-            .bind(monitor.ssl_days_remaining)
-            .execute(&pool)
-            .await;
-
-            let _ =
-                monitors::update_monitor_status(&pool, &monitor.id, status_str, down_since).await;
-        });
-    }
+    let _ = state.reload_tx.send("__ALL__".to_string());
+    state.status_cache.invalidate(None).await;
 
     info!(
         updated_count = updated,
         active_monitors = active,
         total_monitors = total,
         global_state = %global_state,
-        "Executed bulk resume across all monitors with out-of-band evaluation"
+        "Executed bulk resume across all monitors"
     );
 
     Ok(Json(BulkMonitorActionResponse {
@@ -607,7 +722,7 @@ pub async fn bulk_pause_monitors(
     Json(payload): Json<BulkMonitorsPayload>,
 ) -> Result<Json<BulkBatchActionResponse>, AppError> {
     let ids = payload.ids();
-    let updated = monitors::bulk_pause_monitors(&state.db, ids).await?;
+    let updated = monitors::bulk_pause_monitors(&state.write_db, ids).await?;
     info!(count = updated, "Executed bulk pause for selected monitors");
     state.status_cache.invalidate(None).await;
     Ok(Json(BulkBatchActionResponse {
@@ -622,61 +737,14 @@ pub async fn bulk_resume_monitors(
     Json(payload): Json<BulkMonitorsPayload>,
 ) -> Result<Json<BulkBatchActionResponse>, AppError> {
     let ids = payload.ids();
-    let updated = monitors::bulk_resume_monitors(&state.db, ids).await?;
+    let updated = monitors::bulk_resume_monitors(&state.write_db, ids).await?;
 
-    let resumed_monitors = monitors::get_monitors_by_ids(&state.db, ids)
-        .await
-        .unwrap_or_default();
-    for monitor in resumed_monitors {
-        let _ = state.reload_tx.send(monitor.id.clone());
-
-        let pool = state.db.clone();
-        let client = state.http_client.clone();
-        tokio::spawn(async move {
-            let http_options = monitor.http_options();
-            let res = crate::checker::execute_probe(
-                &client,
-                &monitor.check_type,
-                &monitor.url,
-                monitor.port,
-                monitor.dns_record_type.as_deref(),
-                monitor.dns_expected_value.as_deref(),
-                monitor.timeout_secs as u64,
-                Some(&http_options),
-            )
-            .await;
-            let is_up = res.is_up;
-            let is_degraded = is_up
-                && monitor.check_type.eq_ignore_ascii_case("http")
-                && monitor.degraded_threshold_ms.is_some_and(|threshold| res.latency_ms > i64::from(threshold));
-            let status_str = if !is_up { "DOWN" } else if is_degraded { "DEGRADED" } else { "UP" };
-            let now_rfc3339 = chrono::Utc::now().to_rfc3339();
-            let down_since = if status_str == "DOWN" {
-                Some(now_rfc3339.as_str())
-            } else {
-                None
-            };
-
-            let _ = sqlx::query(
-                r#"
-                INSERT INTO check_logs (monitor_id, status_code, latency_ms, response_time_ms, is_up, error_msg, checked_at, created_at, domain_days_remaining, ssl_days_remaining)
-                VALUES (?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'), ?, ?)
-                "#,
-            )
-            .bind(&monitor.id)
-            .bind(res.status_code)
-            .bind(res.latency_ms)
-            .bind(res.latency_ms)
-            .bind(is_up as i32)
-            .bind(&res.error_msg)
-            .bind(monitor.domain_days_remaining)
-            .bind(monitor.ssl_days_remaining)
-            .execute(&pool)
-            .await;
-
-            let _ =
-                monitors::update_monitor_status(&pool, &monitor.id, status_str, down_since).await;
-        });
+    if ids.len() > 50 {
+        let _ = state.reload_tx.send("__ALL__".to_string());
+    } else {
+        for id in ids {
+            let _ = state.reload_tx.send(id.clone());
+        }
     }
 
     info!(
@@ -696,7 +764,7 @@ pub async fn bulk_delete_monitors(
     Json(payload): Json<BulkMonitorsPayload>,
 ) -> Result<Json<BulkDeleteResponse>, AppError> {
     let ids = payload.ids();
-    let (deleted_mons, deleted_logs) = monitors::bulk_delete_monitors(&state.db, ids).await?;
+    let (deleted_mons, deleted_logs) = monitors::bulk_delete_monitors(&state.write_db, ids).await?;
     info!(
         monitors = deleted_mons,
         logs = deleted_logs,
@@ -918,7 +986,8 @@ pub async fn change_password(
 ) -> Result<Json<Value>, AppError> {
     // 1. Verify current_password matches active admin credentials.
     let active_password =
-        crate::api::auth::get_active_admin_password(&state.db, &state.config.admin_password).await;
+        crate::api::auth::get_active_admin_password(&state.db, &state.config.admin_password)
+            .await?;
 
     if !crate::api::auth::verify_password(&payload.current_password, &active_password) {
         return Err(AppError::Unauthorized(
@@ -936,10 +1005,14 @@ pub async fn change_password(
         ));
     }
 
-    // 3. Persist the new password hash into SQLite app_config.
-    crate::api::auth::store_admin_password(&state.write_db, &payload.new_password)
-        .await
-        .map_err(AppError::Database)?;
+    // 3. Persist the new PBKDF2 password hash and bump session_epoch to invalidate prior JWTs.
+    let new_epoch =
+        crate::api::auth::store_admin_password(&state.write_db, &payload.new_password)
+            .await
+            .map_err(AppError::Database)?;
+    state
+        .session_epoch
+        .store(new_epoch, std::sync::atomic::Ordering::Relaxed);
 
     info!("Administrator password updated successfully");
     Ok(Json(json!({
@@ -1133,15 +1206,26 @@ pub async fn create_channel(
         .filter(|s| !s.is_empty());
 
     let ctype = payload.channel_type.trim().to_lowercase();
+    if let Some(ref raw_url) = payload.url {
+        if !raw_url.trim().is_empty() {
+            crate::net_guard::validate_outbound_url(
+                raw_url,
+                state.config.allow_private_targets,
+                false,
+            )
+            .await
+            .map_err(AppError::BadRequest)?;
+        }
+    }
+    if let Some(ref av) = avatar_url {
+        crate::net_guard::validate_outbound_url(av, state.config.allow_private_targets, false)
+            .await
+            .map_err(AppError::BadRequest)?;
+    }
+
     let url = match payload.url {
         Some(ref u) if !u.trim().is_empty() => u.trim().to_string(),
-        _ if ctype == "telegram" => {
-            if let Some(ref tok) = telegram_bot_token {
-                format!("https://api.telegram.org/bot{tok}/sendMessage")
-            } else {
-                "https://api.telegram.org".to_string()
-            }
-        }
+        _ if ctype == "telegram" => "https://api.telegram.org".to_string(),
         _ => String::new(),
     };
 
@@ -1161,7 +1245,7 @@ pub async fn create_channel(
         last_error_at: None,
     };
 
-    let created = crate::db::notifications::create_channel(&state.db, channel).await?;
+    let created = crate::db::notifications::create_channel(&state.write_db, channel).await?;
     Ok((axum::http::StatusCode::CREATED, Json(created)))
 }
 
@@ -1250,12 +1334,36 @@ pub async fn update_channel(
         None => existing.telegram_thread_id,
     };
 
+    let url_normalized = if channel_type == "telegram"
+        && payload.url.is_none()
+        && existing.url.starts_with("https://api.telegram.org/bot")
+    {
+        "https://api.telegram.org"
+    } else {
+        url
+    };
+
+    if !url_normalized.trim().is_empty() {
+        crate::net_guard::validate_outbound_url(
+            url_normalized,
+            state.config.allow_private_targets,
+            false,
+        )
+        .await
+        .map_err(AppError::BadRequest)?;
+    }
+    if let Some(ref av) = avatar_url {
+        crate::net_guard::validate_outbound_url(av, state.config.allow_private_targets, false)
+            .await
+            .map_err(AppError::BadRequest)?;
+    }
+
     let updated = crate::db::notifications::update_channel(
-        &state.db,
+        &state.write_db,
         &id,
         name,
         &channel_type,
-        url,
+        url_normalized,
         is_default,
         bot_name.as_deref(),
         avatar_url.as_deref(),
@@ -1273,7 +1381,7 @@ pub async fn delete_channel(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Result<axum::http::StatusCode, AppError> {
-    let deleted = crate::db::notifications::delete_channel(&state.db, &id).await?;
+    let deleted = crate::db::notifications::delete_channel(&state.write_db, &id).await?;
     if !deleted {
         return Err(AppError::NotFound(format!(
             "Notification channel {id} not found"
@@ -1303,9 +1411,37 @@ pub async fn test_channel(
         }
     };
 
-    match crate::alerting::test_channel(&state.http_client, &channel).await {
+    if !channel.url.trim().is_empty() {
+        if let Err(err) = crate::net_guard::validate_outbound_url(
+            &channel.url,
+            state.config.allow_private_targets,
+            true,
+        )
+        .await
+        {
+            return Err((
+                axum::http::StatusCode::BAD_REQUEST,
+                Json(json!({ "success": false, "error": err })),
+            ));
+        }
+    }
+
+    let test_retry = crate::alerting::RetryConfig {
+        max_attempts: 1,
+        ..Default::default()
+    };
+
+    match crate::alerting::test_channel_with_config(
+        &state.http_client,
+        &channel,
+        Some(&test_retry),
+    )
+    .await
+    {
         Ok(()) => {
-            let _ = crate::db::notifications::record_channel_success(&state.db, &channel.id).await;
+            let _ =
+                crate::db::notifications::record_channel_success(&state.write_db, &channel.id)
+                    .await;
             Ok(Json(json!({
                 "success": true,
                 "message": format!("Test payload successfully delivered to {} ({})", channel.name, channel.channel_type)
@@ -1313,7 +1449,7 @@ pub async fn test_channel(
         }
         Err(err) => {
             let _ = crate::db::notifications::record_channel_failure(
-                &state.db,
+                &state.write_db,
                 &channel.id,
                 &channel.name,
                 &channel.channel_type,
@@ -1415,7 +1551,8 @@ mod tests {
             .await
             .expect("Failed to run migrations");
 
-        let config = crate::config::Config::from_env();
+        let mut config = crate::config::Config::from_env();
+        config.allow_private_targets = true;
         let http_client = reqwest::Client::new();
         let (reload_tx, _) = tokio::sync::broadcast::channel(16);
 
@@ -1426,6 +1563,7 @@ mod tests {
             http_client,
             reload_tx,
             status_cache: crate::api::public::PublicStatusCache::default(),
+            session_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         });
 
         let app = crate::api::router(state.clone()).with_state(state.clone());
@@ -1440,8 +1578,10 @@ mod tests {
             crate::api::auth::create_jwt(&state.config.admin_user, &state.config.jwt_secret)
                 .unwrap();
 
+        let peer_addr = std::net::SocketAddr::from(([127, 0, 0, 1], 45001));
+
         // 1. Unauthenticated request should fail (401)
-        let req = Request::builder()
+        let mut req = Request::builder()
             .method("POST")
             .uri("/api/admin/change-password")
             .header("Content-Type", "application/json")
@@ -1453,11 +1593,12 @@ mod tests {
                 .to_string(),
             ))
             .unwrap();
+        req.extensions_mut().insert(ConnectInfo(peer_addr));
         let res = app.clone().oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
 
         // 2. Authenticated request with invalid current password should return 401 with { "error": "Invalid current password" }
-        let req = Request::builder()
+        let mut req = Request::builder()
             .method("POST")
             .uri("/api/admin/change-password")
             .header("Authorization", format!("Bearer {token}"))
@@ -1470,6 +1611,7 @@ mod tests {
                 .to_string(),
             ))
             .unwrap();
+        req.extensions_mut().insert(ConnectInfo(peer_addr));
         let res = app.clone().oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
         let body = axum::body::to_bytes(res.into_body(), 1024 * 16)
@@ -1479,7 +1621,7 @@ mod tests {
         assert_eq!(json_body["error"], "Invalid current password");
 
         // 3. New password too short (< 8 chars) should return 400 Bad Request
-        let req = Request::builder()
+        let mut req = Request::builder()
             .method("POST")
             .uri("/api/admin/change-password")
             .header("Authorization", format!("Bearer {token}"))
@@ -1492,11 +1634,12 @@ mod tests {
                 .to_string(),
             ))
             .unwrap();
+        req.extensions_mut().insert(ConnectInfo(peer_addr));
         let res = app.clone().oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
 
         // 4. Valid change password should return 200 OK with { "message": "Password updated successfully" }
-        let req = Request::builder()
+        let mut req = Request::builder()
             .method("POST")
             .uri("/api/admin/change-password")
             .header("Authorization", format!("Bearer {token}"))
@@ -1509,6 +1652,7 @@ mod tests {
                 .to_string(),
             ))
             .unwrap();
+        req.extensions_mut().insert(ConnectInfo(peer_addr));
         let res = app.clone().oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         let body = axum::body::to_bytes(res.into_body(), 1024 * 16)
@@ -1517,8 +1661,18 @@ mod tests {
         let json_body: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json_body["message"], "Password updated successfully");
 
+        // 4b. Verify pre-change JWT token is now invalidated (returns 401)
+        let old_tok_req = Request::builder()
+            .method("GET")
+            .uri("/api/monitors")
+            .header("Authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let old_tok_res = app.clone().oneshot(old_tok_req).await.unwrap();
+        assert_eq!(old_tok_res.status(), StatusCode::UNAUTHORIZED);
+
         // 5. Verify old password no longer works for login
-        let req = Request::builder()
+        let mut req = Request::builder()
             .method("POST")
             .uri("/api/auth/login")
             .header("X-Forwarded-For", "10.0.0.42")
@@ -1531,11 +1685,12 @@ mod tests {
                 .to_string(),
             ))
             .unwrap();
+        req.extensions_mut().insert(ConnectInfo(peer_addr));
         let res = app.clone().oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
 
         // 6. Verify new password successfully logs in
-        let req = Request::builder()
+        let mut req = Request::builder()
             .method("POST")
             .uri("/api/auth/login")
             .header("X-Forwarded-For", "10.0.0.42")
@@ -1548,6 +1703,7 @@ mod tests {
                 .to_string(),
             ))
             .unwrap();
+        req.extensions_mut().insert(ConnectInfo(peer_addr));
         let res = app.clone().oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
     }
@@ -1587,7 +1743,7 @@ mod tests {
             .unwrap();
         }
 
-        // 1. Unauthenticated request to private monitor details should return 401
+        // 1. Unauthenticated request to admin details (private or public) should return 401
         let req = Request::builder()
             .method("GET")
             .uri("/api/admin/monitors/mon-priv/details")
@@ -1596,10 +1752,27 @@ mod tests {
         let res = app.clone().oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
 
-        // 2. Unauthenticated request to public monitor details should succeed (200 OK)
         let req = Request::builder()
             .method("GET")
             .uri("/api/admin/monitors/mon-pub/details")
+            .body(Body::empty())
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Unauthenticated request to public details for private monitor returns 404 (no oracle)
+        let req = Request::builder()
+            .method("GET")
+            .uri("/api/public/monitors/mon-priv/details")
+            .body(Body::empty())
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+        // 3. Unauthenticated request to public monitor details succeeds with scrubbed fields
+        let req = Request::builder()
+            .method("GET")
+            .uri("/api/public/monitors/mon-pub/details")
             .body(Body::empty())
             .unwrap();
         let res = app.clone().oneshot(req).await.unwrap();
@@ -1611,6 +1784,7 @@ mod tests {
         assert_eq!(details["monitor"]["id"], "mon-pub");
         assert_eq!(details["monitor"]["name"], "Public Test");
         assert_eq!(details["monitor"]["method"], "GET");
+        assert_eq!(details["monitor"]["channel_ids"].as_array().unwrap().len(), 0);
         assert_eq!(details["slas"]["uptime_24h"], 100.0);
         assert_eq!(details["logs"].as_array().unwrap().len(), 3);
         assert_eq!(details["hourly_latency"].as_array().unwrap().len(), 24);

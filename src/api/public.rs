@@ -21,6 +21,8 @@ fn default_true() -> bool {
 
 // ── In-Memory TTL Status Cache ──────────────────────────────────────────────
 
+const MAX_CACHE_ENTRIES: usize = 256;
+
 /// Thread-safe in-memory TTL cache for public status queries.
 #[derive(Clone)]
 pub struct PublicStatusCache {
@@ -43,8 +45,9 @@ impl PublicStatusCache {
     }
 
     pub async fn get(&self, slug: &str) -> Option<PublicStatus> {
+        let key = slug.to_ascii_lowercase();
         let read = self.entries.read().await;
-        if let Some((inserted_at, status)) = read.get(slug) {
+        if let Some((inserted_at, status)) = read.get(&key) {
             if inserted_at.elapsed() < self.ttl {
                 return Some(status.clone());
             }
@@ -53,14 +56,26 @@ impl PublicStatusCache {
     }
 
     pub async fn set(&self, slug: &str, status: PublicStatus) {
+        let key = slug.to_ascii_lowercase();
         let mut write = self.entries.write().await;
-        write.insert(slug.to_string(), (Instant::now(), status));
+        let ttl = self.ttl;
+        write.retain(|_, (inserted_at, _)| inserted_at.elapsed() < ttl);
+        if write.len() >= MAX_CACHE_ENTRIES && !write.contains_key(&key) {
+            if let Some(oldest_key) = write
+                .iter()
+                .min_by_key(|(_, (inserted_at, _))| *inserted_at)
+                .map(|(k, _)| k.clone())
+            {
+                write.remove(&oldest_key);
+            }
+        }
+        write.insert(key, (Instant::now(), status));
     }
 
     pub async fn invalidate(&self, slug: Option<&str>) {
         let mut write = self.entries.write().await;
         if let Some(s) = slug {
-            write.remove(s);
+            write.remove(&s.to_ascii_lowercase());
         } else {
             write.clear();
         }
@@ -216,6 +231,11 @@ pub async fn get_public_status_impl(
         canonical_url,
     ) = if slug == "default" {
         if let Some(page) = crate::db::status_pages::get_status_page(&state.db, "default").await? {
+            if page.is_public == 0 {
+                return Err(AppError::NotFound(
+                    "Status page 'default' not found".to_string(),
+                ));
+            }
             (
                 page.title,
                 page.description,
@@ -269,6 +289,8 @@ pub async fn get_public_status_impl(
         FROM status_page_monitors spm
         INNER JOIN monitors m ON m.id = spm.monitor_id
         WHERE LOWER(spm.status_page_slug) = LOWER(?)
+          AND m.is_public = 1
+          AND m.is_active = 1
         ORDER BY spm.display_order ASC, m.name ASC
         "#,
     )
@@ -302,8 +324,27 @@ pub async fn get_public_status_impl(
             .collect();
     }
 
-    let maintenance_windows =
-        crate::db::maintenance::get_public_maintenance_windows(&state.db).await?;
+    let visible_ids: std::collections::HashSet<&str> =
+        assigned.iter().map(|m| m.id.as_str()).collect();
+    let maintenance_windows: Vec<_> =
+        crate::db::maintenance::get_public_maintenance_windows(&state.db)
+            .await?
+            .into_iter()
+            .filter_map(|mut w| {
+                let is_global = w.monitor_ids.iter().any(|id| id == "*");
+                if is_global {
+                    w.monitor_ids = vec!["*".to_string()];
+                    Some(w)
+                } else {
+                    w.monitor_ids.retain(|id| visible_ids.contains(id.as_str()));
+                    if w.monitor_ids.is_empty() {
+                        None
+                    } else {
+                        Some(w)
+                    }
+                }
+            })
+            .collect();
 
     let mut public_monitors: Vec<PublicMonitor> = Vec::with_capacity(assigned.len());
     let mut groups_map: Vec<(String, Vec<PublicMonitor>)> = Vec::new();
@@ -370,7 +411,7 @@ pub async fn get_public_status_impl(
             100.0
         };
 
-        if uptime_24h < 100.0 && uptime_24h >= 90.0 {
+        if !in_maintenance && uptime_24h < 99.0 {
             any_degraded = true;
         }
 
@@ -514,7 +555,9 @@ pub async fn robots_txt(State(state): State<Arc<AppState>>) -> impl IntoResponse
     let mut body = String::from("User-agent: *\nDisallow: /admin\nDisallow: /admin/\nDisallow: /api/admin/\nDisallow: /api/\n");
 
     let default_page = pages.iter().find(|p| p.slug == "default");
-    let default_indexed = default_page.map(|p| p.allow_indexing).unwrap_or(true);
+    let default_indexed = default_page
+        .map(|p| p.is_public != 0 && p.allow_indexing)
+        .unwrap_or(true);
 
     if default_indexed {
         body.push_str("Allow: /status\nAllow: /status/\nAllow: /status/default\n");
@@ -522,7 +565,7 @@ pub async fn robots_txt(State(state): State<Arc<AppState>>) -> impl IntoResponse
         body.push_str("Disallow: /status\nDisallow: /status/\nDisallow: /status/default\n");
     }
 
-    for page in pages.iter().filter(|p| p.slug != "default") {
+    for page in pages.iter().filter(|p| p.slug != "default" && p.is_public != 0) {
         if page.allow_indexing {
             body.push_str(&format!("Allow: /status/{}\n", page.slug));
         } else {
@@ -1069,6 +1112,7 @@ mod tests {
             http_client: reqwest::Client::new(),
             reload_tx,
             status_cache: PublicStatusCache::default(),
+            session_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         });
 
         // 1. Insert active public monitor
@@ -1362,6 +1406,7 @@ mod tests {
             http_client,
             reload_tx,
             status_cache: PublicStatusCache::default(),
+            session_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         });
 
         // Seed 3 monitors: m1 (public), m2 (public), m3 (private)
@@ -1454,6 +1499,7 @@ mod tests {
             http_client,
             reload_tx,
             status_cache: PublicStatusCache::default(),
+            session_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         });
 
         // 1. Seed monitors
@@ -1562,6 +1608,7 @@ mod tests {
             http_client,
             reload_tx,
             status_cache: PublicStatusCache::default(),
+            session_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         });
 
         // 1. Seed monitors
@@ -1645,6 +1692,7 @@ mod tests {
             http_client,
             reload_tx,
             status_cache: PublicStatusCache::default(),
+            session_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         });
 
         // 1. Seed active public monitor
@@ -1710,6 +1758,7 @@ mod tests {
             http_client,
             reload_tx,
             status_cache: PublicStatusCache::default(),
+            session_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         });
 
         // 1. Seed 2 monitors
@@ -1828,6 +1877,7 @@ mod tests {
             http_client: reqwest::Client::new(),
             reload_tx,
             status_cache: PublicStatusCache::default(),
+            session_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         });
 
         // 1. Insert DRI and Rekadigi monitors
@@ -1963,6 +2013,7 @@ mod tests {
             http_client: reqwest::Client::new(),
             reload_tx,
             status_cache: PublicStatusCache::default(),
+            session_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         });
 
         // 1. Create a status page with allow_indexing = true and custom SEO tags
