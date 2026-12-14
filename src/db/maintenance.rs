@@ -14,6 +14,8 @@ pub struct MaintenanceWindowRow {
     pub start_time: String,
     pub end_time: String,
     pub created_at: String,
+    #[sqlx(default)]
+    pub applies_to_all: i32,
 }
 
 /// Full maintenance window model including assigned target monitor IDs and dynamic active status.
@@ -100,12 +102,10 @@ pub async fn is_monitor_in_maintenance(
         r#"
         SELECT 1
         FROM maintenance_windows mw
-        JOIN maintenance_monitors mm ON mw.id = mm.maintenance_id
-        WHERE (mm.monitor_id = ? OR mm.monitor_id = '*')
-          AND (
-            (datetime('now') >= datetime(mw.start_time) AND datetime('now') <= datetime(mw.end_time))
-            OR (CURRENT_TIMESTAMP >= mw.start_time AND CURRENT_TIMESTAMP <= mw.end_time)
-          )
+        LEFT JOIN maintenance_monitors mm ON mw.id = mm.maintenance_id
+        WHERE (mw.applies_to_all = 1 OR mm.monitor_id = ?)
+          AND datetime('now') >= datetime(mw.start_time)
+          AND datetime('now') <= datetime(mw.end_time)
         LIMIT 1
         "#,
     )
@@ -122,7 +122,7 @@ pub async fn list_maintenance_windows(
 ) -> Result<Vec<MaintenanceWindowWithMonitors>, AppError> {
     let windows = sqlx::query_as::<_, MaintenanceWindowRow>(
         r#"
-        SELECT id, title, description, start_time, end_time, created_at
+        SELECT id, title, description, start_time, end_time, created_at, applies_to_all
         FROM maintenance_windows
         ORDER BY start_time DESC
         "#,
@@ -134,12 +134,16 @@ pub async fn list_maintenance_windows(
     let mut results = Vec::with_capacity(windows.len());
 
     for w in windows {
-        let monitor_ids = sqlx::query_scalar::<_, String>(
+        let mut monitor_ids = sqlx::query_scalar::<_, String>(
             "SELECT monitor_id FROM maintenance_monitors WHERE maintenance_id = ? ORDER BY monitor_id ASC",
         )
         .bind(&w.id)
         .fetch_all(pool)
         .await?;
+
+        if w.applies_to_all != 0 && monitor_ids.is_empty() {
+            monitor_ids.push("*".to_string());
+        }
 
         let is_active = match (parse_datetime_str(&w.start_time), parse_datetime_str(&w.end_time)) {
             (Ok(start), Ok(end)) => now >= start && now <= end,
@@ -168,7 +172,7 @@ pub async fn get_maintenance_window(
 ) -> Result<Option<MaintenanceWindowWithMonitors>, AppError> {
     let window = sqlx::query_as::<_, MaintenanceWindowRow>(
         r#"
-        SELECT id, title, description, start_time, end_time, created_at
+        SELECT id, title, description, start_time, end_time, created_at, applies_to_all
         FROM maintenance_windows
         WHERE id = ?
         "#,
@@ -181,12 +185,16 @@ pub async fn get_maintenance_window(
         return Ok(None);
     };
 
-    let monitor_ids = sqlx::query_scalar::<_, String>(
+    let mut monitor_ids = sqlx::query_scalar::<_, String>(
         "SELECT monitor_id FROM maintenance_monitors WHERE maintenance_id = ? ORDER BY monitor_id ASC",
     )
     .bind(&w.id)
     .fetch_all(pool)
     .await?;
+
+    if w.applies_to_all != 0 && monitor_ids.is_empty() {
+        monitor_ids.push("*".to_string());
+    }
 
     let now = Utc::now();
     let is_active = match (parse_datetime_str(&w.start_time), parse_datetime_str(&w.end_time)) {
@@ -228,10 +236,34 @@ pub async fn create_maintenance_window(
     let start_str = start_dt.to_rfc3339();
     let end_str = end_dt.to_rfc3339();
 
+    let applies_to_all = payload.monitor_ids.iter().any(|mid| mid.trim() == "*");
+    let mut concrete_ids: Vec<String> = Vec::new();
+    for mid in &payload.monitor_ids {
+        let trimmed = mid.trim();
+        if !trimmed.is_empty() && trimmed != "*" && !concrete_ids.iter().any(|x| x == trimmed) {
+            concrete_ids.push(trimmed.to_string());
+        }
+    }
+
+    let mut tx = pool.begin().await?;
+
+    if !applies_to_all {
+        for mid in &concrete_ids {
+            let exists: Option<(String,)> =
+                sqlx::query_as("SELECT id FROM monitors WHERE id = ?")
+                    .bind(mid)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            if exists.is_none() {
+                return Err(AppError::BadRequest(format!("Monitor '{mid}' not found")));
+            }
+        }
+    }
+
     sqlx::query(
         r#"
-        INSERT INTO maintenance_windows (id, title, description, start_time, end_time, created_at)
-        VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+        INSERT INTO maintenance_windows (id, title, description, start_time, end_time, created_at, applies_to_all)
+        VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?)
         "#,
     )
     .bind(&id)
@@ -239,18 +271,29 @@ pub async fn create_maintenance_window(
     .bind(payload.description.as_deref().map(str::trim))
     .bind(&start_str)
     .bind(&end_str)
-    .execute(pool)
+    .bind(if applies_to_all { 1 } else { 0 })
+    .execute(&mut *tx)
     .await?;
 
-    for monitor_id in &payload.monitor_ids {
-        sqlx::query(
-            "INSERT OR IGNORE INTO maintenance_monitors (maintenance_id, monitor_id) VALUES (?, ?)",
-        )
-        .bind(&id)
-        .bind(monitor_id)
-        .execute(pool)
-        .await?;
+    if !applies_to_all {
+        for monitor_id in &concrete_ids {
+            sqlx::query(
+                "INSERT INTO maintenance_monitors (maintenance_id, monitor_id) VALUES (?, ?)",
+            )
+            .bind(&id)
+            .bind(monitor_id)
+            .execute(&mut *tx)
+            .await?;
+        }
     }
+
+    tx.commit().await?;
+
+    let returned_ids = if applies_to_all {
+        vec!["*".to_string()]
+    } else {
+        concrete_ids
+    };
 
     let now = Utc::now();
     let is_active = now >= start_dt && now <= end_dt;
@@ -263,7 +306,7 @@ pub async fn create_maintenance_window(
         end_time: end_str,
         created_at: Utc::now().to_rfc3339(),
         is_active,
-        monitor_ids: payload.monitor_ids,
+        monitor_ids: returned_ids,
     })
 }
 
@@ -310,40 +353,85 @@ pub async fn update_maintenance_window(
     let start_str = start_dt.to_rfc3339();
     let end_str = end_dt.to_rfc3339();
 
-    sqlx::query(
-        r#"
-        UPDATE maintenance_windows
-        SET title = ?, description = ?, start_time = ?, end_time = ?
-        WHERE id = ?
-        "#,
-    )
-    .bind(&title)
-    .bind(&description)
-    .bind(&start_str)
-    .bind(&end_str)
-    .bind(id)
-    .execute(pool)
-    .await?;
+    let mut tx = pool.begin().await?;
 
     let monitor_ids = if let Some(new_monitors) = payload.monitor_ids {
+        let applies_to_all = new_monitors.iter().any(|mid| mid.trim() == "*");
+        let mut concrete_ids: Vec<String> = Vec::new();
+        for mid in &new_monitors {
+            let trimmed = mid.trim();
+            if !trimmed.is_empty() && trimmed != "*" && !concrete_ids.iter().any(|x| x == trimmed) {
+                concrete_ids.push(trimmed.to_string());
+            }
+        }
+
+        if !applies_to_all {
+            for mid in &concrete_ids {
+                let exists: Option<(String,)> =
+                    sqlx::query_as("SELECT id FROM monitors WHERE id = ?")
+                        .bind(mid)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                if exists.is_none() {
+                    return Err(AppError::BadRequest(format!("Monitor '{mid}' not found")));
+                }
+            }
+        }
+
+        sqlx::query(
+            r#"
+            UPDATE maintenance_windows
+            SET title = ?, description = ?, start_time = ?, end_time = ?, applies_to_all = ?
+            WHERE id = ?
+            "#,
+        )
+        .bind(&title)
+        .bind(&description)
+        .bind(&start_str)
+        .bind(&end_str)
+        .bind(if applies_to_all { 1 } else { 0 })
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+
         sqlx::query("DELETE FROM maintenance_monitors WHERE maintenance_id = ?")
             .bind(id)
-            .execute(pool)
+            .execute(&mut *tx)
             .await?;
 
-        for monitor_id in &new_monitors {
-            sqlx::query(
-                "INSERT OR IGNORE INTO maintenance_monitors (maintenance_id, monitor_id) VALUES (?, ?)",
-            )
-            .bind(id)
-            .bind(monitor_id)
-            .execute(pool)
-            .await?;
+        if applies_to_all {
+            vec!["*".to_string()]
+        } else {
+            for monitor_id in &concrete_ids {
+                sqlx::query(
+                    "INSERT INTO maintenance_monitors (maintenance_id, monitor_id) VALUES (?, ?)",
+                )
+                .bind(id)
+                .bind(monitor_id)
+                .execute(&mut *tx)
+                .await?;
+            }
+            concrete_ids
         }
-        new_monitors
     } else {
+        sqlx::query(
+            r#"
+            UPDATE maintenance_windows
+            SET title = ?, description = ?, start_time = ?, end_time = ?
+            WHERE id = ?
+            "#,
+        )
+        .bind(&title)
+        .bind(&description)
+        .bind(&start_str)
+        .bind(&end_str)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
         existing.monitor_ids
     };
+
+    tx.commit().await?;
 
     let now = Utc::now();
     let is_active = now >= start_dt && now <= end_dt;
@@ -382,12 +470,10 @@ pub async fn get_public_maintenance_windows(
 ) -> Result<Vec<PublicMaintenanceWindow>, AppError> {
     let windows = sqlx::query_as::<_, MaintenanceWindowRow>(
         r#"
-        SELECT id, title, description, start_time, end_time, created_at
+        SELECT id, title, description, start_time, end_time, created_at, applies_to_all
         FROM maintenance_windows
-        WHERE (
-            (datetime(start_time) <= datetime('now', '+7 days') AND datetime(end_time) >= datetime('now'))
-            OR (CURRENT_TIMESTAMP <= datetime(start_time, '+7 days') AND CURRENT_TIMESTAMP <= end_time)
-        )
+        WHERE datetime(start_time) <= datetime('now', '+7 days')
+          AND datetime(end_time) >= datetime('now')
         ORDER BY start_time ASC
         "#,
     )
@@ -398,12 +484,16 @@ pub async fn get_public_maintenance_windows(
     let mut results = Vec::with_capacity(windows.len());
 
     for w in windows {
-        let monitor_ids = sqlx::query_scalar::<_, String>(
+        let mut monitor_ids = sqlx::query_scalar::<_, String>(
             "SELECT monitor_id FROM maintenance_monitors WHERE maintenance_id = ? ORDER BY monitor_id ASC",
         )
         .bind(&w.id)
         .fetch_all(pool)
         .await?;
+
+        if w.applies_to_all != 0 && monitor_ids.is_empty() {
+            monitor_ids.push("*".to_string());
+        }
 
         let is_active = match (parse_datetime_str(&w.start_time), parse_datetime_str(&w.end_time)) {
             (Ok(start), Ok(end)) => now >= start && now <= end,
@@ -428,12 +518,16 @@ pub async fn get_public_maintenance_windows(
 mod tests {
     use super::*;
     use chrono::Duration;
-    use sqlx::sqlite::SqlitePoolOptions;
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use std::str::FromStr;
 
     async fn setup_test_db() -> SqlitePool {
+        let opts = SqliteConnectOptions::from_str("sqlite::memory:")
+            .unwrap()
+            .foreign_keys(true);
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
-            .connect("sqlite::memory:")
+            .connect_with(opts)
             .await
             .unwrap();
 
@@ -524,5 +618,86 @@ mod tests {
         assert!(parse_datetime_str("2026-10-31T14:30").is_ok());
         assert!(parse_datetime_str("2026-10-31 14:30:00").is_ok());
         assert!(parse_datetime_str("invalid").is_err());
+    }
+
+    #[tokio::test]
+    async fn test_overnight_maintenance_does_not_stay_active_after_end() {
+        let pool = setup_test_db().await;
+        let now = Utc::now();
+        let ended_start = now - Duration::hours(26);
+        let ended_end = now - Duration::hours(1);
+
+        create_maintenance_window(
+            &pool,
+            CreateMaintenanceDto {
+                title: "Ended Overnight Window".to_string(),
+                description: None,
+                start_time: ended_start.to_rfc3339(),
+                end_time: ended_end.to_rfc3339(),
+                monitor_ids: vec!["mon-1".to_string()],
+            },
+        )
+        .await
+        .unwrap();
+
+        let far_start = now + Duration::days(30);
+        let far_end = far_start + Duration::hours(2);
+        create_maintenance_window(
+            &pool,
+            CreateMaintenanceDto {
+                title: "Far Future Window".to_string(),
+                description: None,
+                start_time: far_start.to_rfc3339(),
+                end_time: far_end.to_rfc3339(),
+                monitor_ids: vec!["mon-1".to_string()],
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(!is_monitor_in_maintenance(&pool, "mon-1").await.unwrap());
+        let public_windows = get_public_maintenance_windows(&pool).await.unwrap();
+        assert!(public_windows.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_global_wildcard_maintenance_with_foreign_keys_enabled() {
+        let pool = setup_test_db().await;
+        let now = Utc::now();
+
+        let created = create_maintenance_window(
+            &pool,
+            CreateMaintenanceDto {
+                title: "Global Maintenance".to_string(),
+                description: None,
+                start_time: (now - Duration::minutes(5)).to_rfc3339(),
+                end_time: (now + Duration::minutes(30)).to_rfc3339(),
+                monitor_ids: vec!["*".to_string()],
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(created.monitor_ids, vec!["*"]);
+        assert!(is_monitor_in_maintenance(&pool, "mon-1").await.unwrap());
+
+        let err = create_maintenance_window(
+            &pool,
+            CreateMaintenanceDto {
+                title: "Bad Monitor Ref".to_string(),
+                description: None,
+                start_time: (now - Duration::minutes(5)).to_rfc3339(),
+                end_time: (now + Duration::minutes(30)).to_rfc3339(),
+                monitor_ids: vec!["does-not-exist".to_string()],
+            },
+        )
+        .await;
+        assert!(err.is_err());
+
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM maintenance_windows")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
     }
 }

@@ -1244,8 +1244,8 @@ async function fetchWebhooksForModal() {
               <div class="text-[10px] text-neutral-500 dark:text-neutral-400 truncate max-w-xs font-mono">${escapeHtml(w.url)}</div>
             </div>
             <div class="flex items-center gap-1 shrink-0">
-              <button type="button" onclick="populateWebhookForm(cachedWebhooks.find(x => x.id === '${w.id}'))" class="text-xs text-neutral-600 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-white px-2 py-1 rounded hover:bg-black/5 dark:hover:bg-white/10 transition">Edit</button>
-              <button type="button" onclick="deleteWebhook('${w.id}', '${escapeHtml(w.name)}')" class="text-xs text-rose-600 hover:text-rose-700 dark:text-rose-400 dark:hover:text-rose-300 px-2 py-1 rounded hover:bg-rose-500/10 transition">Delete</button>
+              <button type="button" data-modal-action="edit-webhook" data-id="${escapeHtml(w.id)}" class="text-xs text-neutral-600 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-white px-2 py-1 rounded hover:bg-black/5 dark:hover:bg-white/10 transition">Edit</button>
+              <button type="button" data-modal-action="delete-webhook" data-id="${escapeHtml(w.id)}" class="text-xs text-rose-600 hover:text-rose-700 dark:text-rose-400 dark:hover:text-rose-300 px-2 py-1 rounded hover:bg-rose-500/10 transition">Delete</button>
             </div>
           </div>
         `;
@@ -1393,11 +1393,11 @@ function renderStatusPagesList(pages) {
             ${p.description ? `<p class="text-[11px] text-white/40 truncate mt-1">${escapeHtml(p.description)}</p>` : ''}
           </div>
           <div class="flex items-center gap-1.5 shrink-0">
-            <button type="button" onclick="openEditStatusPageForm('${escapeHtml(p.slug)}')" class="px-2.5 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-white/80 hover:text-white text-xs font-medium transition" title="Edit status page and monitor assignments">
+            <button type="button" data-modal-action="edit-status-page" data-id="${escapeHtml(p.slug)}" class="px-2.5 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-white/80 hover:text-white text-xs font-medium transition" title="Edit status page and monitor assignments">
               Edit
             </button>
             ${!isDefault ? `
-              <button type="button" onclick="deleteStatusPageConfirm('${escapeHtml(p.slug)}')" class="px-2.5 py-1.5 rounded-lg bg-white/5 hover:bg-[#ff453a]/20 text-white/50 hover:text-[#ff453a] text-xs font-medium transition" title="Delete status page">
+              <button type="button" data-modal-action="delete-status-page" data-id="${escapeHtml(p.slug)}" class="px-2.5 py-1.5 rounded-lg bg-white/5 hover:bg-[#ff453a]/20 text-white/50 hover:text-[#ff453a] text-xs font-medium transition" title="Delete status page">
                 Delete
               </button>
             ` : ''}
@@ -1918,11 +1918,11 @@ function renderMaintenanceList(windows) {
             </div>
           </div>
           <div class="flex items-center gap-1.5 shrink-0">
-            <button type="button" onclick="openEditMaintenanceForm('${w.id}')" class="p-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-white/70 hover:text-white transition" title="Edit Maintenance Window">
-              <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z"/></svg>
+            <button type="button" data-modal-action="edit-maintenance" data-id="${escapeHtml(w.id)}" class="p-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-white/70 hover:text-white transition" title="Edit Maintenance Window">
+              <svg class="w-3.5 h-3.5 pointer-events-none" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z"/></svg>
             </button>
-            <button type="button" onclick="deleteMaintenanceConfirm('${w.id}', '${escapeHtml(w.title.replace(/'/g, "\\'"))}')" class="p-1.5 rounded-lg bg-white/5 hover:bg-[#ff453a]/20 text-white/70 hover:text-[#ff453a] transition" title="Delete Maintenance Window">
-              <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"/></svg>
+            <button type="button" data-modal-action="delete-maintenance" data-id="${escapeHtml(w.id)}" class="p-1.5 rounded-lg bg-white/5 hover:bg-[#ff453a]/20 text-white/70 hover:text-[#ff453a] transition" title="Delete Maintenance Window">
+              <svg class="w-3.5 h-3.5 pointer-events-none" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"/></svg>
             </button>
           </div>
         </div>
@@ -2174,6 +2174,31 @@ window.switchModalTab = switchModalTab;
 window.closeModal = closeModal;
 window.resetWebhookForm = resetWebhookForm;
 window.deleteWebhook = deleteWebhook;
+
+document.addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-modal-action]');
+  if (!btn) return;
+  const action = btn.dataset.modalAction;
+  const id = btn.dataset.id;
+  if (!id) return;
+
+  if (action === 'edit-webhook') {
+    const wh = (cachedWebhooks || []).find((x) => x.id === id);
+    if (wh) populateWebhookForm(wh);
+  } else if (action === 'delete-webhook') {
+    const wh = (cachedWebhooks || []).find((x) => x.id === id);
+    deleteWebhook(id, wh ? wh.name : '');
+  } else if (action === 'edit-maintenance') {
+    openEditMaintenanceForm(id);
+  } else if (action === 'delete-maintenance') {
+    const mw = (cachedMaintenanceWindows || []).find((x) => x.id === id);
+    deleteMaintenanceConfirm(id, mw ? mw.title : '');
+  } else if (action === 'edit-status-page') {
+    openEditStatusPageForm(id);
+  } else if (action === 'delete-status-page') {
+    deleteStatusPageConfirm(id);
+  }
+});
 
 document.addEventListener('DOMContentLoaded', () => {
   const providerSelect = document.getElementById('w-provider');

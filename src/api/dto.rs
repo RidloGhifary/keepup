@@ -51,6 +51,60 @@ pub struct UpdateMonitorDto {
     pub degraded_threshold_ms: Option<Option<i32>>,
 }
 
+/// Shared numeric bounds validation for monitor creation and updates.
+pub fn validate_monitor_limits(
+    interval: Option<i32>,
+    timeout: Option<i32>,
+    retries: Option<i32>,
+    domain_days: Option<i32>,
+    ssl_days: Option<i32>,
+    expiry_days: Option<i32>,
+) -> Result<(), AppError> {
+    if let Some(interval) = interval {
+        if !(1..=86_400).contains(&interval) {
+            return Err(AppError::BadRequest(
+                "check_interval_secs must be between 1 and 86400 seconds".to_string(),
+            ));
+        }
+    }
+    if let Some(timeout) = timeout {
+        if !(1..=120).contains(&timeout) {
+            return Err(AppError::BadRequest(
+                "timeout_secs must be between 1 and 120 seconds".to_string(),
+            ));
+        }
+    }
+    if let Some(retries) = retries {
+        if !(1..=20).contains(&retries) {
+            return Err(AppError::BadRequest(
+                "max_retries must be between 1 and 20".to_string(),
+            ));
+        }
+    }
+    if let Some(days) = domain_days {
+        if !(1..=3650).contains(&days) {
+            return Err(AppError::BadRequest(
+                "domain_warning_days must be between 1 and 3650 days".to_string(),
+            ));
+        }
+    }
+    if let Some(days) = ssl_days {
+        if !(1..=3650).contains(&days) {
+            return Err(AppError::BadRequest(
+                "ssl_warning_days must be between 1 and 3650 days".to_string(),
+            ));
+        }
+    }
+    if let Some(days) = expiry_days {
+        if !(1..=3650).contains(&days) {
+            return Err(AppError::BadRequest(
+                "expiry_threshold_days must be between 1 and 3650 days".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl UpdateMonitorDto {
     pub fn validate(&self) -> Result<(), AppError> {
         if let Some(ref name) = self.name {
@@ -116,48 +170,14 @@ impl UpdateMonitorDto {
                 )));
             }
         }
-        if let Some(interval) = self.check_interval_secs {
-            if interval < 1 {
-                return Err(AppError::BadRequest(
-                    "check_interval_secs must be at least 1 second".to_string(),
-                ));
-            }
-        }
-        if let Some(timeout) = self.timeout_secs {
-            if timeout < 1 {
-                return Err(AppError::BadRequest(
-                    "timeout_secs must be at least 1 second".to_string(),
-                ));
-            }
-        }
-        if let Some(retries) = self.max_retries {
-            if retries < 1 {
-                return Err(AppError::BadRequest(
-                    "max_retries must be at least 1".to_string(),
-                ));
-            }
-        }
-        if let Some(days) = self.domain_warning_days {
-            if days < 1 {
-                return Err(AppError::BadRequest(
-                    "domain_warning_days must be at least 1 day".to_string(),
-                ));
-            }
-        }
-        if let Some(days) = self.ssl_warning_days {
-            if days < 1 {
-                return Err(AppError::BadRequest(
-                    "ssl_warning_days must be at least 1 day".to_string(),
-                ));
-            }
-        }
-        if let Some(days) = self.expiry_threshold_days {
-            if days < 1 {
-                return Err(AppError::BadRequest(
-                    "expiry_threshold_days must be at least 1 day".to_string(),
-                ));
-            }
-        }
+        validate_monitor_limits(
+            self.check_interval_secs,
+            self.timeout_secs,
+            self.max_retries,
+            self.domain_warning_days,
+            self.ssl_warning_days,
+            self.expiry_threshold_days,
+        )?;
         let http_options = crate::checker::HttpOptions {
             method: self.http_method.clone().unwrap_or_else(|| "GET".to_string()),
             headers_json: self.http_headers_json.clone().flatten(),

@@ -295,14 +295,16 @@ pub fn extract_expiration_from_whois_text(
 pub fn extract_referral_whois_server(raw_response: &str) -> Option<String> {
     static REF_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re = REF_RE.get_or_init(|| {
-        regex::Regex::new(r"(?i)(?:refer|whois|Whois Server):\s*([a-zA-Z0-9.-]+\.[a-zA-Z]{2,})")
-            .expect("Valid referral WHOIS regex pattern")
+        regex::Regex::new(
+            r"(?im)^\s*(?:refer|registrar whois server|whois server|whois):\s*([a-zA-Z0-9.-]+\.[a-zA-Z]{2,})",
+        )
+        .expect("Valid referral WHOIS regex pattern")
     });
 
     for cap in re.captures_iter(raw_response) {
         if let Some(m) = cap.get(1) {
             let s = m.as_str().trim();
-            if !s.is_empty() && !s.contains("iana.org") {
+            if !s.is_empty() && !s.to_ascii_lowercase().contains("iana.org") {
                 return Some(s.to_string());
             }
         }
@@ -314,7 +316,14 @@ pub fn extract_referral_whois_server(raw_response: &str) -> Option<String> {
 /// and ±15% pseudorandom jitter for transient network or rate-limiting errors.
 pub async fn query_raw_whois_socket(clean_domain: &str) -> Result<DateTime<Utc>, WhoisError> {
     let clean = clean_domain.trim();
-    if clean.is_empty() || clean.contains(' ') || clean.starts_with('.') || clean.ends_with('.') {
+    let valid_chars = !clean.is_empty()
+        && !clean.starts_with('.')
+        && !clean.ends_with('.')
+        && !clean.starts_with('-')
+        && clean
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+    if !valid_chars {
         return Err(WhoisError::InvalidDomain(clean_domain.to_string()));
     }
 
@@ -445,9 +454,29 @@ fn query_whois_server_recursive<'a>(
         // If no expiration was found and referral depth remaining, check for referral server
         if depth < MAX_REFERRALS {
             if let Some(referral_server) = extract_referral_whois_server(&raw_response) {
-                if !referral_server.eq_ignore_ascii_case(server)
-                    && !server_addr.starts_with(&referral_server)
+                let current_host = server.split(':').next().unwrap_or(server);
+                if !referral_server.eq_ignore_ascii_case(current_host)
+                    && !referral_server.eq_ignore_ascii_case(server)
                 {
+                    let allow_referral = match tokio::time::timeout(
+                        Duration::from_secs(3),
+                        tokio::net::lookup_host((referral_server.as_str(), 43)),
+                    )
+                    .await
+                    {
+                        Ok(Ok(addrs)) => addrs
+                            .into_iter()
+                            .all(|sa| crate::net_guard::is_ip_allowed(sa.ip(), false)),
+                        _ => false,
+                    };
+                    if !allow_referral {
+                        tracing::warn!(
+                            domain = %clean_domain,
+                            referral = %referral_server,
+                            "Blocked unsafe or unresolvable WHOIS referral server"
+                        );
+                        return extract_expiration_from_whois_text(clean_domain, &raw_response);
+                    }
                     tracing::debug!(
                         domain = %clean_domain,
                         from = %server_addr,

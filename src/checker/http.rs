@@ -191,6 +191,10 @@ pub async fn ping_http(
             .danger_accept_invalid_certs(options.ignore_tls_errors);
         if !options.follow_redirects {
             builder = builder.redirect(reqwest::redirect::Policy::none());
+        } else {
+            builder = builder.redirect(crate::net_guard::redirect_policy(
+                crate::net_guard::env_allow_private_targets(),
+            ));
         }
         match builder.build() {
             Ok(client) => Some(client),
@@ -211,7 +215,7 @@ pub async fn ping_http(
 
     let response = match request.send().await {
         Ok(response) => response,
-        Err(error) => return fail(None, error.to_string()),
+        Err(error) => return fail(None, error.without_url().to_string()),
     };
     let status = response.status().as_u16();
     let status_ok = expected_codes
@@ -234,12 +238,12 @@ pub async fn ping_http(
         .as_deref()
         .filter(|keyword| !keyword.is_empty())
     {
-        let body = match response.text().await {
-            Ok(body) => body,
+        let body = match crate::net_guard::read_bounded_bytes(response, 1024 * 1024).await {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
             Err(error) => {
                 return fail(
                     Some(status as i32),
-                    format!("Failed to read response body: {error}"),
+                    format!("Failed to read response body: {}", error.without_url()),
                 )
             }
         };

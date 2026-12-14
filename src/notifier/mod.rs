@@ -93,9 +93,10 @@ pub async fn dispatch_alerts(pool: &SqlitePool, client: &Client, payload: &Alert
         "Dispatching alerts"
     );
 
-    let is_recovery = payload.new_status == "UP" && payload.old_status == "DOWN";
+    let is_recovery =
+        payload.new_status == "UP" && (payload.old_status == "DOWN" || payload.old_status == "DEGRADED");
 
-    for wh in &webhooks {
+    for wh in webhooks {
         if is_recovery && !wh.notify_on_resolve {
             info!(webhook = %wh.name, "Skipping recovery notification because notify_on_resolve is disabled");
             continue;
@@ -111,19 +112,30 @@ pub async fn dispatch_alerts(pool: &SqlitePool, client: &Client, payload: &Alert
             }
         };
 
-        let use_default = wh.use_default_template;
-        let template = wh.message_template.as_deref();
+        let client = client.clone();
+        let payload = payload.clone();
+        let allow_private = crate::net_guard::env_allow_private_targets();
 
-        let result = match provider {
-            Provider::Discord => discord::send(client, &wh.url, payload, use_default, template).await,
-            Provider::Slack => slack::send(client, &wh.url, payload, use_default, template).await,
-            Provider::Generic => generic::send(client, &wh.url, payload, use_default, template).await,
-        };
+        tokio::spawn(async move {
+            if let Err(err) = crate::net_guard::validate_outbound_url(&wh.url, allow_private, true).await {
+                error!(webhook = %wh.name, ?provider, "Alert delivery blocked by SSRF guard: {err}");
+                return;
+            }
 
-        match result {
-            Ok(()) => info!(webhook = %wh.name, ?provider, "Alert delivered"),
-            Err(e) => error!(webhook = %wh.name, ?provider, "Alert delivery failed: {e}"),
-        }
+            let use_default = wh.use_default_template;
+            let template = wh.message_template.as_deref();
+
+            let result = match provider {
+                Provider::Discord => discord::send(&client, &wh.url, &payload, use_default, template).await,
+                Provider::Slack => slack::send(&client, &wh.url, &payload, use_default, template).await,
+                Provider::Generic => generic::send(&client, &wh.url, &payload, use_default, template).await,
+            };
+
+            match result {
+                Ok(()) => info!(webhook = %wh.name, ?provider, "Alert delivered"),
+                Err(e) => error!(webhook = %wh.name, ?provider, "Alert delivery failed: {e}"),
+            }
+        });
     }
 }
 

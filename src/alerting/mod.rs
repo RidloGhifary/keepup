@@ -76,13 +76,16 @@ fn parse_retry_after(header: Option<&reqwest::header::HeaderValue>) -> Option<Du
     None
 }
 
-/// Truncate long error bodies to prevent log pollution.
+/// Truncate long error bodies on a valid UTF-8 character boundary to prevent panics and log pollution.
 fn truncate_text(s: &str, max_len: usize) -> &str {
     if s.len() <= max_len {
-        s
-    } else {
-        &s[..max_len]
+        return s;
     }
+    let mut end = max_len;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 /// Classification of notification delivery attempt outcome.
@@ -295,7 +298,7 @@ pub fn build_channel_request(
 
 /// Executes a single HTTP dispatch attempt with status-aware error classification.
 pub async fn execute_channel_attempt(
-    client: &Client,
+    _client: &Client,
     channel: &NotificationChannel,
     payload: &AlertPayload,
 ) -> DispatchOutcome {
@@ -304,8 +307,15 @@ pub async fn execute_channel_attempt(
         Err(err) => return DispatchOutcome::PermanentFailure { error: err, status_code: None },
     };
 
+    if let Err(err) = crate::net_guard::validate_http_url_static(&url, true) {
+        return DispatchOutcome::PermanentFailure {
+            error: format!("Blocked destination URL: {err}"),
+            status_code: None,
+        };
+    }
+
     let timeout = Duration::from_secs(5);
-    let resp = client
+    let resp = crate::net_guard::webhook_http_client()
         .post(&url)
         .timeout(timeout)
         .json(&body)
@@ -319,27 +329,39 @@ pub async fn execute_channel_attempt(
                 DispatchOutcome::Success
             } else if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
                 let retry_after = parse_retry_after(r.headers().get(reqwest::header::RETRY_AFTER));
-                let text = r.text().await.unwrap_or_default();
+                let bytes = crate::net_guard::read_bounded_bytes(r, 4096)
+                    .await
+                    .unwrap_or_default();
+                let text = String::from_utf8_lossy(&bytes);
                 DispatchOutcome::TransientFailure {
                     error: format!("HTTP 429 Too Many Requests: {}", truncate_text(&text, 250)),
                     status_code: Some(429),
                     retry_after,
                 }
             } else if status.is_server_error() {
-                let text = r.text().await.unwrap_or_default();
+                let bytes = crate::net_guard::read_bounded_bytes(r, 4096)
+                    .await
+                    .unwrap_or_default();
+                let text = String::from_utf8_lossy(&bytes);
                 DispatchOutcome::TransientFailure {
                     error: format!("HTTP {} Server Error: {}", status.as_u16(), truncate_text(&text, 250)),
                     status_code: Some(status.as_u16()),
                     retry_after: None,
                 }
             } else if status.is_client_error() {
-                let text = r.text().await.unwrap_or_default();
+                let bytes = crate::net_guard::read_bounded_bytes(r, 4096)
+                    .await
+                    .unwrap_or_default();
+                let text = String::from_utf8_lossy(&bytes);
                 DispatchOutcome::PermanentFailure {
                     error: format!("HTTP {} Client Error: {}", status.as_u16(), truncate_text(&text, 250)),
                     status_code: Some(status.as_u16()),
                 }
             } else {
-                let text = r.text().await.unwrap_or_default();
+                let bytes = crate::net_guard::read_bounded_bytes(r, 4096)
+                    .await
+                    .unwrap_or_default();
+                let text = String::from_utf8_lossy(&bytes);
                 DispatchOutcome::PermanentFailure {
                     error: format!("Unexpected HTTP status {}: {}", status.as_u16(), truncate_text(&text, 250)),
                     status_code: Some(status.as_u16()),
@@ -347,26 +369,27 @@ pub async fn execute_channel_attempt(
             }
         }
         Err(err) => {
-            if err.is_builder() {
+            let clean_err = err.without_url();
+            if clean_err.is_builder() {
                 DispatchOutcome::PermanentFailure {
-                    error: format!("Malformed request: {err}"),
+                    error: format!("Malformed request: {clean_err}"),
                     status_code: None,
                 }
-            } else if err.is_timeout() {
+            } else if clean_err.is_timeout() {
                 DispatchOutcome::TransientFailure {
-                    error: format!("Request timed out: {err}"),
+                    error: format!("Request timed out: {clean_err}"),
                     status_code: None,
                     retry_after: None,
                 }
-            } else if err.is_connect() {
+            } else if clean_err.is_connect() {
                 DispatchOutcome::TransientFailure {
-                    error: format!("Connection refused/failed: {err}"),
+                    error: format!("Connection refused/failed: {clean_err}"),
                     status_code: None,
                     retry_after: None,
                 }
             } else {
                 DispatchOutcome::TransientFailure {
-                    error: format!("Network IO error: {err}"),
+                    error: format!("Network IO error: {clean_err}"),
                     status_code: None,
                     retry_after: None,
                 }
@@ -681,6 +704,15 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::Mutex;
     use sqlx::sqlite::SqlitePoolOptions;
+
+    #[test]
+    fn test_truncate_text_multibyte_utf8_does_not_panic() {
+        let mut s = "a".repeat(249);
+        s.push('🔴'); // 4-byte UTF-8 char spanning bytes 249..253
+        let truncated = truncate_text(&s, 250);
+        assert_eq!(truncated.len(), 249);
+        assert_eq!(truncated, &"a".repeat(249));
+    }
 
     #[test]
     fn test_calculate_retry_delay_exponential_growth_and_jitter() {

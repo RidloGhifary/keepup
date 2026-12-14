@@ -156,12 +156,45 @@ async function fetchRecentLogsForMonitors(monitors, signal) {
 
 // ── Overview Hero & Statistics ───────────────────────────────────────────────
 
+function resolveMonitorStatus(m) {
+  if (m.is_active === 0) return "PAUSED";
+  const sm = window.statusMap || statusMap;
+  const live = sm && sm[m.id];
+  const raw = (live && live.current_status) || m.last_status || "UP";
+  return String(raw).toUpperCase();
+}
+
 function updateOverviewHero(statusData) {
   const overallBadge = document.getElementById("overall-status-badge");
   const overallText = document.getElementById("overall-status-text");
   const overallPulse = document.getElementById("overall-status-pulse");
 
-  const status = statusData.status || "All Systems Operational";
+  let status = statusData.status || "All Systems Operational";
+  const allMons = window.allMonitors || [];
+  if (allMons.length > 0) {
+    let anyDown = false;
+    let anyDegraded = false;
+    allMons.forEach((m) => {
+      if (m.is_active === 0) return;
+      const st = resolveMonitorStatus(m);
+      const live = statusMap[m.id];
+      if (st === "DOWN") {
+        anyDown = true;
+      } else if (
+        st === "DEGRADED" ||
+        (st !== "MAINTENANCE" && live && live.uptime_24h !== undefined && live.uptime_24h < 95.0)
+      ) {
+        anyDegraded = true;
+      }
+    });
+    if (anyDown) {
+      status = "Major Outage";
+    } else if (anyDegraded) {
+      status = "Partial System Outage";
+    } else {
+      status = "All Systems Operational";
+    }
+  }
   if (overallText) overallText.innerText = status;
 
   if (overallBadge && overallPulse) {
@@ -196,7 +229,7 @@ function updateOverviewHero(statusData) {
   let avgUptime = 100.0;
   if (publicMonitors.length > 0) {
     const sumUptime = publicMonitors.reduce(
-      (acc, m) => acc + (m.uptime_24h || 100),
+      (acc, m) => acc + (m.uptime_24h ?? 100),
       0,
     );
     avgUptime = sumUptime / publicMonitors.length;
@@ -239,13 +272,10 @@ let currentSortKey = localStorage.getItem("keepup_sort_key") || "status";
 let currentSortDir = localStorage.getItem("keepup_sort_dir") || "desc";
 
 function getStatusRank(m) {
-  if (m.is_active === 0) return 4; // PAUSED
-  const sm = window.statusMap || statusMap;
-  const live = (sm && sm[m.id]) || m;
-  const status =
-    live?.current_status ||
-    (live?.is_up === false ? "DOWN" : m.current_status || "UP");
-  switch (status.toUpperCase()) {
+  const status = resolveMonitorStatus(m);
+  switch (status) {
+    case "PAUSED":
+      return 4;
     case "DOWN":
       return 0;
     case "DEGRADED":
@@ -739,8 +769,9 @@ function updateSingleMonitorCardDOM(m) {
   if (!el) return false;
 
   const live = statusMap[m.id];
-  const isUp = live ? live.current_status === "UP" : true;
-  const isPaused = m.is_active === 0;
+  const resolved = resolveMonitorStatus(m);
+  const isPaused = resolved === "PAUSED";
+  const isUp = resolved === "UP";
   const isSelected =
     window.selectedMonitorIds && window.selectedMonitorIds.has(m.id);
   const anySelected =
@@ -752,16 +783,15 @@ function updateSingleMonitorCardDOM(m) {
   if (isPaused) {
     statusColor = "#8e8e93";
     statusLabel = "PAUSED";
-  } else if (live && live.current_status === "MAINTENANCE") {
+  } else if (resolved === "MAINTENANCE") {
     statusColor = "#c084fc";
     statusLabel = "MAINTENANCE";
-  } else if (!isUp) {
+  } else if (resolved === "DOWN") {
     statusColor = "#ff453a";
     statusLabel = "DOWN";
   } else if (
-    live &&
-    (live.current_status === "DEGRADED" ||
-      (live.uptime_24h !== undefined && live.uptime_24h < 95.0))
+    resolved === "DEGRADED" ||
+    (live && live.uptime_24h !== undefined && live.uptime_24h < 95.0)
   ) {
     statusColor = "#ffd60a";
     statusLabel = "DEGRADED";
@@ -1016,8 +1046,9 @@ window.renderProtocolBadge = renderProtocolBadge;
 
 function renderMonitorCard(m) {
   const live = statusMap[m.id];
-  const isUp = live ? live.current_status === "UP" : true;
-  const isPaused = m.is_active === 0;
+  const resolved = resolveMonitorStatus(m);
+  const isPaused = resolved === "PAUSED";
+  const isUp = resolved === "UP";
   const isSelected =
     window.selectedMonitorIds && window.selectedMonitorIds.has(m.id);
   const anySelected =
@@ -1029,16 +1060,15 @@ function renderMonitorCard(m) {
   if (isPaused) {
     statusColor = "#8e8e93"; // Neutral Gray
     statusLabel = "PAUSED";
-  } else if (live && live.current_status === "MAINTENANCE") {
+  } else if (resolved === "MAINTENANCE") {
     statusColor = "#c084fc"; // Maintenance Purple
     statusLabel = "MAINTENANCE";
-  } else if (!isUp) {
+  } else if (resolved === "DOWN") {
     statusColor = "#ff453a"; // Outage Red
     statusLabel = "DOWN";
   } else if (
-    live &&
-    (live.current_status === "DEGRADED" ||
-      (live.uptime_24h !== undefined && live.uptime_24h < 95.0))
+    resolved === "DEGRADED" ||
+    (live && live.uptime_24h !== undefined && live.uptime_24h < 95.0)
   ) {
     statusColor = "#ffd60a"; // Degraded Yellow
     statusLabel = "DEGRADED";
@@ -1151,31 +1181,31 @@ function renderMonitorCard(m) {
           ${m.is_public === 1 ? "🌐 Public" : "🔒 Private"}
         </span>
         <div class="flex items-center gap-1.5">
-          <button data-action="toggle-active" data-id="${m.id}" data-active="${m.is_active === 1}" onclick="toggleMonitorActive('${m.id}', ${m.is_active === 1})" class="p-1.5 rounded-lg text-neutral-500 hover:text-neutral-900 dark:text-white/60 dark:hover:text-white hover:bg-black/5 dark:hover:bg-white/10 transition" title="${m.is_active === 1 ? "Pause Monitor" : "Resume Monitor"}">
+          <button data-action="toggle-active" data-id="${m.id}" data-active="${m.is_active === 1}" class="p-1.5 rounded-lg text-neutral-500 hover:text-neutral-900 dark:text-white/60 dark:hover:text-white hover:bg-black/5 dark:hover:bg-white/10 transition" title="${m.is_active === 1 ? "Pause Monitor" : "Resume Monitor"}">
             ${
               m.is_active === 1
                 ? `<svg class="w-4 h-4 pointer-events-none" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 9v6m4-6v6m7-3a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>`
                 : `<svg class="w-4 h-4 text-[#30d158] pointer-events-none" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M14.752 11.168l-3.197-2.132A1 1 0 0010 9.87v4.263a1 1 0 001.555.832l3.197-2.132a1 1 0 000-1.664z"/><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>`
             }
           </button>
-          <button data-action="open-badge" data-id="${m.id}" data-name="${escapeHtml(m.name)}" onclick="openBadgeModal('${m.id}', '${escapeHtml(m.name)}')" class="p-1.5 text-neutral-400 hover:text-emerald-400 hover:bg-white/5 rounded-md transition" title="Get Status Badge">
+          <button data-action="open-badge" data-id="${m.id}" class="p-1.5 text-neutral-400 hover:text-emerald-400 hover:bg-white/5 rounded-md transition" title="Get Status Badge">
             <svg class="w-4 h-4 pointer-events-none" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M7 7h10v10M7 17L17 7"/>
             </svg>
           </button>
-          <button data-action="clone-monitor" data-id="${m.id}" onclick="cloneMonitor('${m.id}')" class="px-2.5 py-1 rounded-lg bg-black/5 hover:bg-black/10 dark:bg-white/5 dark:hover:bg-white/10 text-neutral-700 hover:text-neutral-900 dark:text-white/80 dark:hover:text-white font-medium border border-black/5 dark:border-white/10 transition flex items-center gap-1" title="Clone Target">
+          <button data-action="clone-monitor" data-id="${m.id}" class="px-2.5 py-1 rounded-lg bg-black/5 hover:bg-black/10 dark:bg-white/5 dark:hover:bg-white/10 text-neutral-700 hover:text-neutral-900 dark:text-white/80 dark:hover:text-white font-medium border border-black/5 dark:border-white/10 transition flex items-center gap-1" title="Clone Target">
             <svg class="w-3.5 h-3.5 pointer-events-none" fill="none" viewBox="0 0 24 24" stroke="currentColor">
               <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z"/>
             </svg>
             <span>Clone</span>
           </button>
-          <button data-action="edit-monitor" data-id="${m.id}" onclick="openEditMonitorModal('${m.id}')" class="px-2.5 py-1 rounded-lg bg-black/5 hover:bg-black/10 dark:bg-white/5 dark:hover:bg-white/10 text-neutral-700 hover:text-neutral-900 dark:text-white/80 dark:hover:text-white font-medium border border-black/5 dark:border-white/10 transition" title="Edit Target">
+          <button data-action="edit-monitor" data-id="${m.id}" class="px-2.5 py-1 rounded-lg bg-black/5 hover:bg-black/10 dark:bg-white/5 dark:hover:bg-white/10 text-neutral-700 hover:text-neutral-900 dark:text-white/80 dark:hover:text-white font-medium border border-black/5 dark:border-white/10 transition" title="Edit Target">
             Edit
           </button>
-          <button data-action="view-logs" data-id="${m.id}" data-name="${escapeHtml(m.name)}" data-url="${escapeHtml(m.url)}" onclick="viewLogs('${m.id}', '${escapeHtml(m.name)}', '${escapeHtml(m.url)}')" class="px-2.5 py-1 rounded-lg bg-black/5 hover:bg-black/10 dark:bg-white/5 dark:hover:bg-white/10 text-neutral-700 hover:text-neutral-900 dark:text-white/80 dark:hover:text-white font-medium border border-black/5 dark:border-white/10 transition" title="View History Logs">
+          <button data-action="view-logs" data-id="${m.id}" class="px-2.5 py-1 rounded-lg bg-black/5 hover:bg-black/10 dark:bg-white/5 dark:hover:bg-white/10 text-neutral-700 hover:text-neutral-900 dark:text-white/80 dark:hover:text-white font-medium border border-black/5 dark:border-white/10 transition" title="View History Logs">
             Logs
           </button>
-          <button data-action="delete-monitor" data-id="${m.id}" data-name="${escapeHtml(m.name)}" onclick="deleteMonitor('${m.id}', '${escapeHtml(m.name)}')" class="p-1.5 rounded-lg text-neutral-400 hover:text-[#ff453a] hover:bg-[#ff453a]/10 transition" title="Delete Target">
+          <button data-action="delete-monitor" data-id="${m.id}" class="p-1.5 rounded-lg text-neutral-400 hover:text-[#ff453a] hover:bg-[#ff453a]/10 transition" title="Delete Target">
             <svg class="w-4 h-4 pointer-events-none" fill="none" viewBox="0 0 24 24" stroke="currentColor">
               <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"/>
             </svg>
@@ -1190,8 +1220,9 @@ function renderMonitorCard(m) {
 
 function renderMonitorListRow(m) {
   const live = statusMap[m.id];
-  const isUp = live ? live.current_status === "UP" : true;
-  const isPaused = m.is_active === 0;
+  const resolved = resolveMonitorStatus(m);
+  const isPaused = resolved === "PAUSED";
+  const isUp = resolved === "UP";
   const isSelected =
     window.selectedMonitorIds && window.selectedMonitorIds.has(m.id);
   const anySelected =
@@ -1203,16 +1234,15 @@ function renderMonitorListRow(m) {
   if (isPaused) {
     statusColor = "#8e8e93";
     statusLabel = "PAUSED";
-  } else if (live && live.current_status === "MAINTENANCE") {
+  } else if (resolved === "MAINTENANCE") {
     statusColor = "#c084fc";
     statusLabel = "MAINTENANCE";
-  } else if (!isUp) {
+  } else if (resolved === "DOWN") {
     statusColor = "#ff453a";
     statusLabel = "DOWN";
   } else if (
-    live &&
-    (live.current_status === "DEGRADED" ||
-      (live.uptime_24h !== undefined && live.uptime_24h < 95.0))
+    resolved === "DEGRADED" ||
+    (live && live.uptime_24h !== undefined && live.uptime_24h < 95.0)
   ) {
     statusColor = "#ffd60a";
     statusLabel = "DEGRADED";
@@ -1287,23 +1317,23 @@ function renderMonitorListRow(m) {
         </div>
 
         <div class="flex items-center gap-1.5 shrink-0">
-          <button data-action="toggle-active" data-id="${m.id}" data-active="${m.is_active === 1}" onclick="toggleMonitorActive('${m.id}', ${m.is_active === 1})" class="p-1.5 rounded-lg text-neutral-500 hover:text-neutral-900 dark:text-white/60 dark:hover:text-white hover:bg-black/5 dark:hover:bg-white/10 transition" title="Toggle Pause">
+          <button data-action="toggle-active" data-id="${m.id}" data-active="${m.is_active === 1}" class="p-1.5 rounded-lg text-neutral-500 hover:text-neutral-900 dark:text-white/60 dark:hover:text-white hover:bg-black/5 dark:hover:bg-white/10 transition" title="Toggle Pause">
             ${m.is_active === 1 ? "⏸" : "▶"}
           </button>
-          <button data-action="open-badge" data-id="${m.id}" data-name="${escapeHtml(m.name)}" onclick="openBadgeModal('${m.id}', '${escapeHtml(m.name)}')" class="p-1.5 text-neutral-400 hover:text-emerald-400 hover:bg-white/5 rounded-md transition" title="Get Status Badge">
+          <button data-action="open-badge" data-id="${m.id}" class="p-1.5 text-neutral-400 hover:text-emerald-400 hover:bg-white/5 rounded-md transition" title="Get Status Badge">
             <svg class="w-4 h-4 pointer-events-none" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M7 7h10v10M7 17L17 7"/>
             </svg>
           </button>
-          <button data-action="clone-monitor" data-id="${m.id}" onclick="cloneMonitor('${m.id}')" class="px-2.5 py-1 rounded-lg bg-black/5 hover:bg-black/10 dark:bg-white/5 dark:hover:bg-white/10 text-neutral-700 hover:text-neutral-900 dark:text-white/80 dark:hover:text-white border border-black/5 dark:border-white/10 font-medium transition flex items-center gap-1" title="Clone Target">
+          <button data-action="clone-monitor" data-id="${m.id}" class="px-2.5 py-1 rounded-lg bg-black/5 hover:bg-black/10 dark:bg-white/5 dark:hover:bg-white/10 text-neutral-700 hover:text-neutral-900 dark:text-white/80 dark:hover:text-white border border-black/5 dark:border-white/10 font-medium transition flex items-center gap-1" title="Clone Target">
             <svg class="w-3.5 h-3.5 pointer-events-none" fill="none" viewBox="0 0 24 24" stroke="currentColor">
               <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z"/>
             </svg>
             <span class="hidden sm:inline">Clone</span>
           </button>
-          <button data-action="edit-monitor" data-id="${m.id}" onclick="openEditMonitorModal('${m.id}')" class="px-2.5 py-1 rounded-lg bg-black/5 hover:bg-black/10 dark:bg-white/5 dark:hover:bg-white/10 text-neutral-700 hover:text-neutral-900 dark:text-white/80 dark:hover:text-white border border-black/5 dark:border-white/10 font-medium transition">Edit</button>
-          <button data-action="view-logs" data-id="${m.id}" data-name="${escapeHtml(m.name)}" data-url="${escapeHtml(m.url)}" onclick="viewLogs('${m.id}', '${escapeHtml(m.name)}', '${escapeHtml(m.url)}')" class="px-2.5 py-1 rounded-lg bg-black/5 hover:bg-black/10 dark:bg-white/5 dark:hover:bg-white/10 text-neutral-700 hover:text-neutral-900 dark:text-white/80 dark:hover:text-white border border-black/5 dark:border-white/10 font-medium transition">Logs</button>
-          <button data-action="delete-monitor" data-id="${m.id}" data-name="${escapeHtml(m.name)}" onclick="deleteMonitor('${m.id}', '${escapeHtml(m.name)}')" class="p-1.5 text-neutral-400 hover:text-[#ff453a] hover:bg-[#ff453a]/10 rounded-lg transition">✕</button>
+          <button data-action="edit-monitor" data-id="${m.id}" class="px-2.5 py-1 rounded-lg bg-black/5 hover:bg-black/10 dark:bg-white/5 dark:hover:bg-white/10 text-neutral-700 hover:text-neutral-900 dark:text-white/80 dark:hover:text-white border border-black/5 dark:border-white/10 font-medium transition">Edit</button>
+          <button data-action="view-logs" data-id="${m.id}" class="px-2.5 py-1 rounded-lg bg-black/5 hover:bg-black/10 dark:bg-white/5 dark:hover:bg-white/10 text-neutral-700 hover:text-neutral-900 dark:text-white/80 dark:hover:text-white border border-black/5 dark:border-white/10 font-medium transition">Logs</button>
+          <button data-action="delete-monitor" data-id="${m.id}" class="p-1.5 text-neutral-400 hover:text-[#ff453a] hover:bg-[#ff453a]/10 rounded-lg transition">✕</button>
         </div>
       </div>
     </div>
@@ -1362,12 +1392,12 @@ function renderWebhookItem(w) {
       </div>
 
       <div class="flex items-center gap-2 shrink-0">
-        <button data-action="test-webhook" data-id="${w.id}" data-name="${escapeHtml(w.name)}" onclick="testWebhookDirect('${w.id}', '${escapeHtml(w.name)}')" class="px-2.5 py-1 text-xs font-medium rounded-lg bg-black/5 hover:bg-black/10 dark:bg-white/5 dark:hover:bg-white/10 text-neutral-700 hover:text-neutral-900 dark:text-white/80 dark:hover:text-white border border-black/5 dark:border-white/10 transition" title="Test Notification">
+        <button data-action="test-webhook" data-id="${w.id}" class="px-2.5 py-1 text-xs font-medium rounded-lg bg-black/5 hover:bg-black/10 dark:bg-white/5 dark:hover:bg-white/10 text-neutral-700 hover:text-neutral-900 dark:text-white/80 dark:hover:text-white border border-black/5 dark:border-white/10 transition" title="Test Notification">
           Test
         </button>
         <!-- Smooth toggle -->
         <label class="relative inline-flex items-center cursor-pointer">
-          <input type="checkbox" ${isEnabled ? "checked" : ""} data-action="toggle-webhook" data-id="${w.id}" data-enabled="${isEnabled}" onchange="toggleWebhookActive('${w.id}', ${isEnabled})" class="sr-only peer">
+          <input type="checkbox" ${isEnabled ? "checked" : ""} data-action="toggle-webhook" data-id="${w.id}" data-enabled="${isEnabled}" class="sr-only peer">
           <div class="w-9 h-5 bg-neutral-300 dark:bg-neutral-700 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-[#30d158]"></div>
         </label>
       </div>
@@ -2787,8 +2817,8 @@ document.addEventListener("click", (e) => {
     }
     case "open-badge": {
       const id = target.dataset.id;
-      const name = target.dataset.name;
-      openBadgeModal(id, name);
+      const mon = (window.allMonitors || []).find((x) => x.id === id);
+      openBadgeModal(id, mon ? mon.name : target.dataset.name || "");
       break;
     }
     case "clone-monitor": {
@@ -2805,8 +2835,9 @@ document.addEventListener("click", (e) => {
     }
     case "view-logs": {
       const id = target.dataset.id;
-      const name = target.dataset.name;
-      const url = target.dataset.url;
+      const mon = (window.allMonitors || []).find((x) => x.id === id);
+      const name = mon ? mon.name : target.dataset.name || "";
+      const url = mon ? mon.url : target.dataset.url || "";
       if (typeof window.viewLogs === "function") {
         window.viewLogs(id, name, url);
       }
@@ -2814,7 +2845,8 @@ document.addEventListener("click", (e) => {
     }
     case "delete-monitor": {
       const id = target.dataset.id;
-      const name = target.dataset.name;
+      const mon = (window.allMonitors || []).find((x) => x.id === id);
+      const name = mon ? mon.name : target.dataset.name || "";
       if (typeof window.deleteMonitor === "function") {
         window.deleteMonitor(id, name);
       }
@@ -2822,8 +2854,34 @@ document.addEventListener("click", (e) => {
     }
     case "test-webhook": {
       const id = target.dataset.id;
-      const name = target.dataset.name;
-      testWebhookDirect(id, name);
+      const wh = (window.allWebhooks || []).find((x) => x.id === id);
+      testWebhookDirect(id, wh ? wh.name : target.dataset.name || "");
+      break;
+    }
+    case "edit-channel": {
+      const id = target.dataset.id;
+      if (id && typeof window.openEditChannelModal === "function") {
+        window.openEditChannelModal(id);
+      }
+      break;
+    }
+    case "delete-channel": {
+      const id = target.dataset.id;
+      const ch = (window.cachedChannels || []).find((c) => c.id === id);
+      if (id) deleteNotificationChannel(id, ch ? ch.name : "");
+      break;
+    }
+    case "test-channel": {
+      const id = target.dataset.id;
+      const ch = (window.cachedChannels || []).find((c) => c.id === id);
+      if (id) testNotificationChannel(id, ch ? ch.name : "", target);
+      break;
+    }
+    case "force-refresh-asset": {
+      const id = target.dataset.id;
+      if (id && typeof window.forceRefreshAssetRow === "function") {
+        window.forceRefreshAssetRow(id, target);
+      }
       break;
     }
     case "close-badge-modal": {
@@ -3070,7 +3128,7 @@ function renderAssetExpiryTable(items) {
         <td class="py-3 px-4">${domainCell}</td>
         <td class="py-3 px-4">${urgencyCell}</td>
         <td class="py-3 px-4 text-right">
-          <button type="button" onclick="forceRefreshAssetRow('${escapeHtml(item.monitor_id)}', this)" class="px-2.5 py-1 text-xs rounded-lg bg-white/5 hover:bg-white/10 text-white/80 hover:text-white border border-white/10 transition inline-flex items-center gap-1 font-sans cursor-pointer active:scale-95" title="Force immediate TLS and domain check">
+          <button type="button" data-action="force-refresh-asset" data-id="${escapeHtml(item.monitor_id)}" class="px-2.5 py-1 text-xs rounded-lg bg-white/5 hover:bg-white/10 text-white/80 hover:text-white border border-white/10 transition inline-flex items-center gap-1 font-sans cursor-pointer active:scale-95" title="Force immediate TLS and domain check">
             <span>⚡</span><span>Force Refresh</span>
           </button>
         </td>
@@ -3141,8 +3199,17 @@ function maskUrl(url) {
   if (!url) return "";
   try {
     const parsed = new URL(url);
-    const parts = parsed.pathname.split("/");
-    if (parts.length > 2) {
+    let path = parsed.pathname.replace(/\/bot[^/]+/i, "/bot••••••••");
+    path = path.replace(
+      /(\/api\/webhooks\/\d+\/)[^/]+/i,
+      "$1••••••••",
+    );
+    path = path.replace(
+      /(\/services\/[^/]+\/[^/]+\/)[^/]+/i,
+      "$1••••••••",
+    );
+    const parts = path.split("/");
+    if (parts.length > 2 && path === parsed.pathname) {
       const last = parts[parts.length - 1];
       const masked =
         last.length > 8
@@ -3151,7 +3218,7 @@ function maskUrl(url) {
       parts[parts.length - 1] = masked;
       return `${parsed.protocol}//${parsed.host}${parts.join("/")}`;
     }
-    return `${parsed.protocol}//${parsed.host}${parsed.pathname.slice(0, 8)}••••`;
+    return `${parsed.protocol}//${parsed.host}${path}`;
   } catch (_) {
     if (url.length > 24) {
       return url.slice(0, 16) + "••••" + url.slice(-4);
@@ -3226,20 +3293,20 @@ function renderChannelCard(channel) {
           </div>
           <!-- Action Menu -->
           <div class="flex items-center gap-1 shrink-0">
-            <button onclick="openEditChannelModal('${channel.id}')" class="p-1.5 rounded-lg text-white/50 hover:text-white hover:bg-white/10 transition cursor-pointer" title="Edit Channel">
-              <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+            <button data-action="edit-channel" data-id="${escapeHtml(channel.id)}" class="p-1.5 rounded-lg text-white/50 hover:text-white hover:bg-white/10 transition cursor-pointer" title="Edit Channel">
+              <svg class="w-3.5 h-3.5 pointer-events-none" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15.232 5.232l3.536 3.536m-2.036-5.036a2.5 2.5 0 113.536 3.536L6.5 21.036H3v-3.572L16.732 3.732z"/>
               </svg>
             </button>
-            <button onclick="deleteNotificationChannel('${channel.id}', '${escapeHtml(channel.name)}')" class="p-1.5 rounded-lg text-white/50 hover:text-rose-400 hover:bg-rose-500/10 transition cursor-pointer" title="Delete Channel">
-              <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+            <button data-action="delete-channel" data-id="${escapeHtml(channel.id)}" class="p-1.5 rounded-lg text-white/50 hover:text-rose-400 hover:bg-rose-500/10 transition cursor-pointer" title="Delete Channel">
+              <svg class="w-3.5 h-3.5 pointer-events-none" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"/>
               </svg>
             </button>
           </div>
         </div>
 
-        <div class="font-mono text-xs text-white/50 truncate select-all bg-black/30 border border-white/5 rounded-xl px-2.5 py-1.5" title="${escapeHtml(channel.url)}">
+        <div class="font-mono text-xs text-white/50 truncate select-all bg-black/30 border border-white/5 rounded-xl px-2.5 py-1.5" title="${escapeHtml(masked)}">
           ${escapeHtml(masked)}
         </div>
         ${botCustomizationBadge}
@@ -3249,7 +3316,7 @@ function renderChannelCard(channel) {
 
       <div class="pt-2 border-t border-white/5 flex items-center justify-between">
         <span class="text-[10px] font-mono text-white/40">Created ${formatDate(channel.created_at)}</span>
-        <button id="test-chan-btn-${channel.id}" onclick="testNotificationChannel('${channel.id}', '${escapeHtml(channel.name)}', this)" class="px-3 py-1 text-xs font-medium rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-white/90 hover:text-white transition flex items-center gap-1.5 cursor-pointer">
+        <button id="test-chan-btn-${channel.id}" data-action="test-channel" data-id="${escapeHtml(channel.id)}" class="px-3 py-1 text-xs font-medium rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-white/90 hover:text-white transition flex items-center gap-1.5 cursor-pointer">
           <svg class="w-3 h-3 text-[#0a84ff]" fill="none" viewBox="0 0 24 24" stroke="currentColor">
             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z"/>
           </svg>

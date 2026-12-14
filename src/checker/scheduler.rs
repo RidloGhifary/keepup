@@ -38,7 +38,6 @@ struct Monitor {
     #[sqlx(default)]
     pub check_ssl: i32,
     #[sqlx(default)]
-    #[allow(dead_code)]
     pub ssl_warning_days: i32,
     pub ssl_expires_at: Option<String>,
     pub ssl_days_remaining: Option<i32>,
@@ -130,6 +129,27 @@ impl Default for MonitorState {
 
 // ── Public entry point ───────────────────────────────────────────────────────
 
+fn build_prev_state(monitor: &Monitor, states: &HashMap<String, MonitorState>) -> MonitorState {
+    let last_change = monitor
+        .down_since
+        .as_deref()
+        .and_then(|ds| chrono::DateTime::parse_from_rfc3339(ds).ok())
+        .map(|dt| dt.with_timezone(&Utc))
+        .or_else(|| {
+            states
+                .get(&monitor.id)
+                .filter(|s| s.status == monitor.last_status)
+                .map(|s| s.last_state_change)
+        })
+        .unwrap_or_else(Utc::now);
+
+    MonitorState {
+        status: monitor.last_status.clone(),
+        consecutive_failures: monitor.current_consecutive_fails,
+        last_state_change: last_change,
+    }
+}
+
 /// Run the health-check scheduler loop **forever**.
 ///
 /// Every tick (1 s) the scheduler queries for active monitors whose last
@@ -179,8 +199,12 @@ pub async fn run_scheduler(
 
     // In-memory map: monitor_id → live state.
     let mut states: HashMap<String, MonitorState> = HashMap::new();
+    let mut in_flight: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut join_set: tokio::task::JoinSet<(String, MonitorState, Option<AlertPayload>)> =
+        tokio::task::JoinSet::new();
 
     let mut tick = time::interval(Duration::from_secs(1));
+    tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
 
     // Semaphore to enforce bounded concurrency for check execution (max 25 concurrent probes)
     let probe_semaphore = Arc::new(tokio::sync::Semaphore::new(25));
@@ -196,33 +220,14 @@ pub async fn run_scheduler(
                     }
                 };
 
-                if monitors.is_empty() {
-                    continue;
-                }
-
-                let mut join_set = tokio::task::JoinSet::new();
-
                 for monitor in monitors {
+                    if !in_flight.insert(monitor.id.clone()) {
+                        continue;
+                    }
                     let sem = probe_semaphore.clone();
                     let write_pool = write_pool.clone();
                     let client = client.clone();
-
-                    let state = states
-                        .entry(monitor.id.clone())
-                        .or_insert_with(|| {
-                            let last_change = monitor
-                                .down_since
-                                .as_deref()
-                                .and_then(|ds| chrono::DateTime::parse_from_rfc3339(ds).ok())
-                                .map(|dt| dt.with_timezone(&Utc))
-                                .unwrap_or_else(Utc::now);
-                            MonitorState {
-                                status: monitor.last_status.clone(),
-                                consecutive_failures: monitor.current_consecutive_fails,
-                                last_state_change: last_change,
-                            }
-                        })
-                        .clone();
+                    let state = build_prev_state(&monitor, &states);
 
                     join_set.spawn(async move {
                         let _permit = sem.acquire_owned().await.ok();
@@ -231,77 +236,79 @@ pub async fn run_scheduler(
                         (monitor.id, new_state, alert)
                     });
                 }
+            }
+            Some(res) = join_set.join_next(), if !join_set.is_empty() => {
+                match res {
+                    Ok((monitor_id, new_state, alert)) => {
+                        in_flight.remove(&monitor_id);
+                        let prev_status = states.get(&monitor_id).map(|s| s.status.clone());
+                        let status_changed = prev_status.as_deref() != Some(&new_state.status);
 
-                while let Some(res) = join_set.join_next().await {
-                    match res {
-                        Ok((monitor_id, new_state, alert)) => {
-                            let prev_status = states.get(&monitor_id).map(|s| s.status.clone());
-                            let status_changed = prev_status.as_deref() != Some(&new_state.status);
+                        states.insert(monitor_id, new_state);
 
-                            states.insert(monitor_id, new_state);
-
-                            if status_changed {
-                                status_cache.invalidate(None).await;
-                            }
-
-                            if let Some(payload) = alert {
-                                let write_pool = write_pool.clone();
-                                let client = client.clone();
-                                tokio::spawn(async move {
-                                    crate::alerting::dispatch_alerts(&write_pool, &client, &payload).await;
-                                });
-                            }
+                        if status_changed {
+                            status_cache.invalidate(None).await;
                         }
-                        Err(e) => {
-                            error!("Error in concurrent monitor probe task: {e}");
+
+                        if let Some(payload) = alert {
+                            let write_pool = write_pool.clone();
+                            let client = client.clone();
+                            tokio::spawn(async move {
+                                crate::alerting::dispatch_alerts(&write_pool, &client, &payload).await;
+                            });
                         }
+                    }
+                    Err(e) => {
+                        error!("Error in concurrent monitor probe task: {e}");
                     }
                 }
             }
             reload_res = reload_rx.recv() => {
                 match reload_res {
+                    Ok(monitor_id) if monitor_id == "__ALL__" => {
+                        info!("Global reload signal received; queueing due monitors");
+                        status_cache.invalidate(None).await;
+                        if let Ok(monitors) = fetch_due_monitors(&read_pool).await {
+                            for monitor in monitors {
+                                if !in_flight.insert(monitor.id.clone()) {
+                                    continue;
+                                }
+                                let sem = probe_semaphore.clone();
+                                let write_pool = write_pool.clone();
+                                let client = client.clone();
+                                let state = build_prev_state(&monitor, &states);
+                                join_set.spawn(async move {
+                                    let _permit = sem.acquire_owned().await.ok();
+                                    let (new_state, alert) =
+                                        run_check_and_evaluate(&write_pool, &client, &monitor, &state).await;
+                                    (monitor.id, new_state, alert)
+                                });
+                            }
+                        }
+                    }
                     Ok(monitor_id) => {
                         info!(monitor_id = %monitor_id, "Reload signal received; re-arming monitor check immediately");
                         status_cache.invalidate(None).await;
-                        if let Ok(Some(monitor)) = fetch_monitor_by_id(&read_pool, &monitor_id).await {
-                            let write_pool = write_pool.clone();
-                            let client = client.clone();
-
-                            let state = states
-                                .entry(monitor.id.clone())
-                                .or_insert_with(|| {
-                                    let last_change = monitor
-                                        .down_since
-                                        .as_deref()
-                                        .and_then(|ds| chrono::DateTime::parse_from_rfc3339(ds).ok())
-                                        .map(|dt| dt.with_timezone(&Utc))
-                                        .unwrap_or_else(Utc::now);
-                                    MonitorState {
-                                        status: monitor.last_status.clone(),
-                                        consecutive_failures: monitor.current_consecutive_fails,
-                                        last_state_change: last_change,
-                                    }
-                                })
-                                .clone();
-
-                            let (new_state, alert) =
-                                run_check_and_evaluate(&write_pool, &client, &monitor, &state).await;
-
-                            let prev_status = states.get(&monitor.id).map(|s| s.status.clone());
-                            let status_changed = prev_status.as_deref() != Some(&new_state.status);
-
-                            states.insert(monitor.id.clone(), new_state);
-
-                            if status_changed {
-                                status_cache.invalidate(None).await;
+                        match fetch_monitor_by_id(&read_pool, &monitor_id).await {
+                            Ok(Some(monitor)) => {
+                                if in_flight.insert(monitor.id.clone()) {
+                                    let sem = probe_semaphore.clone();
+                                    let write_pool = write_pool.clone();
+                                    let client = client.clone();
+                                    let state = build_prev_state(&monitor, &states);
+                                    join_set.spawn(async move {
+                                        let _permit = sem.acquire_owned().await.ok();
+                                        let (new_state, alert) =
+                                            run_check_and_evaluate(&write_pool, &client, &monitor, &state).await;
+                                        (monitor.id, new_state, alert)
+                                    });
+                                }
                             }
-
-                            if let Some(payload) = alert {
-                                let write_pool = write_pool.clone();
-                                let client = client.clone();
-                                tokio::spawn(async move {
-                                    crate::alerting::dispatch_alerts(&write_pool, &client, &payload).await;
-                                });
+                            Ok(None) => {
+                                states.remove(&monitor_id);
+                            }
+                            Err(e) => {
+                                error!(monitor_id = %monitor_id, "Failed to fetch reloaded monitor: {e}");
                             }
                         }
                     }
@@ -334,32 +341,47 @@ async fn run_check_and_evaluate(
         .await
         .unwrap_or(false);
 
-    // ── Check RDAP domain registration expiration if enabled ────────
-    let mut domain_days: Option<i32> = monitor.domain_days_remaining;
-    let mut domain_expires: Option<String> = monitor.domain_expires_at.clone();
+    let is_expiry = monitor.check_type == "expiry";
+    let is_http = (monitor.check_type.is_empty() || monitor.check_type == "http") && !is_expiry;
+    let timeout_secs = monitor.timeout_secs.clamp(1, 120) as u64;
+
+    // Check RDAP domain & TLS expiration (reset on expiry monitors so stale DB values never mask failures).
+    let mut domain_days: Option<i32> = if is_expiry {
+        None
+    } else {
+        monitor.domain_days_remaining
+    };
+    let mut domain_expires: Option<String> = if is_expiry {
+        None
+    } else {
+        monitor.domain_expires_at.clone()
+    };
+    let mut ssl_days: Option<i32> = if is_expiry {
+        None
+    } else {
+        monitor.ssl_days_remaining
+    };
 
     let mut ssl_issuer: Option<String> = monitor.ssl_issuer.clone();
     let mut ssl_serial_number: Option<String> = monitor.ssl_serial_number.clone();
     let mut caa_status: Option<String> = monitor.caa_status.clone();
     let mut caa_details: Option<String> = monitor.caa_details.clone();
 
-    let is_expiry = monitor.check_type == "expiry";
-    let is_http = (monitor.check_type.is_empty() || monitor.check_type == "http") && !is_expiry;
-
     if is_expiry {
         let (ssl_res, domain_res) = tokio::join!(
-            crate::checker::tls::check_ssl_expiration(&monitor.url, monitor.timeout_secs as u64),
+            crate::checker::tls::check_ssl_expiration(&monitor.url, timeout_secs),
             crate::checker::domain::check_domain_expiration(client, &monitor.url)
         );
 
         match ssl_res {
             Ok(info) => {
+                ssl_days = Some(info.days_remaining as i32);
                 let caa_res = crate::checker::caa::inspect_caa_records(
                     &monitor.url,
                     info.issuer_cn.as_deref(),
                     info.issuer_org.as_deref(),
                     &info.issuer_full,
-                    monitor.timeout_secs as u64,
+                    timeout_secs,
                 )
                 .await;
 
@@ -448,73 +470,74 @@ async fn run_check_and_evaluate(
             }
         }
 
-        // Milestone Alert Suppression Tracking: only dispatch at [30, 14, 7, 3, 1] days
-        if let Some(days) = domain_days {
-            if days <= monitor.domain_warning_days {
-                let milestone = [0, 1, 3, 7, 14, 30]
-                    .into_iter()
-                    .find(|&m| days <= m && m <= monitor.domain_warning_days);
+        // Milestone Alert Suppression Tracking: only dispatch outside maintenance windows
+        if !in_maintenance {
+            if let Some(days) = domain_days {
+                if days <= monitor.domain_warning_days {
+                    let milestone = [0, 1, 3, 7, 14, 30]
+                        .into_iter()
+                        .find(|&m| days <= m && m <= monitor.domain_warning_days);
 
-                if let Some(m) = milestone {
-                    if monitor.last_domain_alert_days != Some(m) {
-                        info!(
-                            monitor = %monitor.name,
-                            days_remaining = days,
-                            milestone = m,
-                            "Domain expiration alert milestone reached; dispatching alert"
-                        );
+                    if let Some(m) = milestone {
+                        if monitor.last_domain_alert_days != Some(m) {
+                            info!(
+                                monitor = %monitor.name,
+                                days_remaining = days,
+                                milestone = m,
+                                "Domain expiration alert milestone reached; dispatching alert"
+                            );
 
-                        if let Err(e) = crate::db::monitors::update_domain_alert_milestone(
-                            pool,
-                            &monitor.id,
-                            Some(m),
-                        )
-                        .await
-                        {
-                            error!(monitor_id = %monitor.id, "Failed to record domain alert milestone: {e}");
-                        }
-
-                        let pool_alert = pool.clone();
-                        let client_alert = client.clone();
-                        let alert_payload = AlertPayload {
-                            monitor_id: Some(monitor.id.clone()),
-                            monitor_name: monitor.name.clone(),
-                            monitor_url: monitor.url.clone(),
-                            new_status: "DOMAIN_EXPIRING_SOON".to_string(),
-                            old_status: monitor.last_status.clone(),
-                            http_status: None,
-                            response_time_ms: None,
-                            error_msg: Some(if days <= 0 {
-                                format!("Domain registration has expired ({days} days remaining)")
-                            } else {
-                                format!("Domain registration expires in {days} day(s)")
-                            }),
-                            downtime_duration: None,
-                            downtime_duration_secs: None,
-                            timestamp: Utc::now().to_rfc3339(),
-                            domain_days_remaining: Some(days as i64),
-                            domain_expires_at: domain_expires.clone(),
-                        };
-
-                        tokio::spawn(async move {
-                            crate::alerting::dispatch_alerts(
-                                &pool_alert,
-                                &client_alert,
-                                &alert_payload,
+                            if let Err(e) = crate::db::monitors::update_domain_alert_milestone(
+                                pool,
+                                &monitor.id,
+                                Some(m),
                             )
-                            .await;
-                        });
+                            .await
+                            {
+                                error!(monitor_id = %monitor.id, "Failed to record domain alert milestone: {e}");
+                            }
+
+                            let pool_alert = pool.clone();
+                            let client_alert = client.clone();
+                            let alert_payload = AlertPayload {
+                                monitor_id: Some(monitor.id.clone()),
+                                monitor_name: monitor.name.clone(),
+                                monitor_url: monitor.url.clone(),
+                                new_status: "DOMAIN_EXPIRING_SOON".to_string(),
+                                old_status: monitor.last_status.clone(),
+                                http_status: None,
+                                response_time_ms: None,
+                                error_msg: Some(if days <= 0 {
+                                    format!("Domain registration has expired ({days} days remaining)")
+                                } else {
+                                    format!("Domain registration expires in {days} day(s)")
+                                }),
+                                downtime_duration: None,
+                                downtime_duration_secs: None,
+                                timestamp: Utc::now().to_rfc3339(),
+                                domain_days_remaining: Some(days as i64),
+                                domain_expires_at: domain_expires.clone(),
+                            };
+
+                            tokio::spawn(async move {
+                                crate::alerting::dispatch_alerts(
+                                    &pool_alert,
+                                    &client_alert,
+                                    &alert_payload,
+                                )
+                                .await;
+                            });
+                        }
                     }
+                } else if monitor.last_domain_alert_days.is_some() {
+                    let _ = crate::db::monitors::update_domain_alert_milestone(pool, &monitor.id, None)
+                        .await;
                 }
-            } else if monitor.last_domain_alert_days.is_some() {
-                let _ = crate::db::monitors::update_domain_alert_milestone(pool, &monitor.id, None)
-                    .await;
             }
         }
     }
 
     // ── Check TLS / SSL certificate expiration if enabled ───────────
-    let mut ssl_days: Option<i32> = monitor.ssl_days_remaining;
     if is_http && monitor.check_ssl == 1 {
         let needs_ssl_lookup = match &monitor.ssl_last_checked_at {
             None => true,
@@ -587,7 +610,7 @@ async fn run_check_and_evaluate(
             monitor.port,
             monitor.dns_record_type.as_deref(),
             monitor.dns_expected_value.as_deref(),
-            monitor.timeout_secs as u64,
+            timeout_secs,
             Some(&http_options),
         )
         .await;
@@ -634,7 +657,7 @@ async fn run_check_and_evaluate(
         return (next, None);
     }
 
-    let result = if is_expiry {
+    let mut result = if is_expiry {
         let min_days = match (ssl_days, domain_days) {
             (Some(s), Some(d)) => Some(s.min(d)),
             (Some(s), None) => Some(s),
@@ -684,7 +707,7 @@ async fn run_check_and_evaluate(
             monitor.port,
             monitor.dns_record_type.as_deref(),
             monitor.dns_expected_value.as_deref(),
-            monitor.timeout_secs as u64,
+            timeout_secs,
             Some(&http_options),
         )
         .await;
@@ -726,10 +749,21 @@ async fn run_check_and_evaluate(
         (None, Some(d)) => Some(d),
         (None, None) => None,
     };
+    let ssl_expiring_soon = is_http
+        && monitor.check_ssl == 1
+        && ssl_days.is_some_and(|d| d <= monitor.ssl_warning_days);
+    if ssl_expiring_soon && result.error_msg.is_none() {
+        result.error_msg = Some(format!(
+            "SSL certificate expiring in {} day(s) (warning threshold: {}d)",
+            ssl_days.unwrap_or(0),
+            monitor.ssl_warning_days
+        ));
+    }
     let is_degraded = (is_expiry
         && min_days
             .map(|d| d <= monitor.expiry_threshold_days)
             .unwrap_or(false))
+        || ssl_expiring_soon
         || caa_status.as_deref() == Some("MISMATCH")
         || (result.is_up
             && check_type_str.eq_ignore_ascii_case("http")

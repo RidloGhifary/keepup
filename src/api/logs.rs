@@ -41,10 +41,13 @@ pub async fn by_monitor(
     Path(id): Path<String>,
     Query(params): Query<LogQuery>,
 ) -> Result<Json<Vec<LogEntry>>, AppError> {
-    let limit = params.limit.unwrap_or(100).min(1000);
-    let since = params
-        .since
-        .unwrap_or_else(|| "1970-01-01T00:00:00".to_string());
+    let limit = params.limit.unwrap_or(100).clamp(1, 1000);
+    let since = match params.since {
+        Some(ref s) if !s.trim().is_empty() => crate::db::maintenance::parse_datetime_str(s)?
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string(),
+        _ => "1970-01-01 00:00:00".to_string(),
+    };
 
     let rows = sqlx::query_as::<_, LogEntry>(
         "SELECT id, monitor_id, status_code, latency_ms, is_up, error_msg, checked_at \
@@ -68,28 +71,36 @@ pub async fn public_history(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Result<Json<Vec<LogEntry>>, AppError> {
-    // Verify the monitor exists and is public.
-    let is_public: Option<(i32,)> =
-        sqlx::query_as("SELECT is_public FROM monitors WHERE id = ?")
+    // Verify the monitor exists, is public, and is active using a uniform 404.
+    let visibility: Option<(i32, i32)> =
+        sqlx::query_as("SELECT is_public, is_active FROM monitors WHERE id = ?")
             .bind(&id)
             .fetch_optional(&state.db)
             .await?;
 
-    match is_public {
-        None => return Err(AppError::NotFound(format!("Monitor {id} not found"))),
-        Some((0,)) => return Err(AppError::NotFound("Monitor is not public".to_string())),
-        _ => {}
+    match visibility {
+        Some((1, 1)) => {}
+        _ => return Err(AppError::NotFound("Monitor not found".to_string())),
     }
 
-    let rows = sqlx::query_as::<_, LogEntry>(
+    let mut rows = sqlx::query_as::<_, LogEntry>(
         "SELECT id, monitor_id, status_code, latency_ms, is_up, error_msg, checked_at \
          FROM   check_logs \
          WHERE  monitor_id = ? AND checked_at > datetime('now', '-24 hours') \
-         ORDER  BY checked_at DESC",
+         ORDER  BY checked_at DESC \
+         LIMIT  1500",
     )
     .bind(&id)
     .fetch_all(&state.db)
     .await?;
+
+    for row in &mut rows {
+        row.error_msg = match row.error_msg.as_deref() {
+            Some("MAINTENANCE") => Some("MAINTENANCE".to_string()),
+            _ if row.is_up == 1 => None,
+            _ => Some("Check failed".to_string()),
+        };
+    }
 
     Ok(Json(rows))
 }

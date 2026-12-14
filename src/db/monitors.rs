@@ -719,7 +719,7 @@ pub async fn bulk_delete_monitors(
 
     let relation_tables = [
         "check_logs",
-        "monitor_notifications",
+        "monitor_webhooks",
         "status_page_monitors",
         "maintenance_monitors",
         "monitor_notification_channels",
@@ -730,7 +730,7 @@ pub async fn bulk_delete_monitors(
         for id in ids {
             q = q.bind(id);
         }
-        let _ = q.execute(&mut *tx).await;
+        q.execute(&mut *tx).await?;
     }
 
     let del_sql = format!("DELETE FROM monitors WHERE id IN ({placeholders})");

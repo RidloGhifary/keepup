@@ -188,7 +188,7 @@ pub async fn check_ssl_expiration(
 
         let now = Utc::now();
         let duration = not_after_dt.signed_duration_since(now);
-        let days_remaining = duration.num_days();
+        let days_remaining = crate::checker::domain::days_remaining_from_duration(duration);
 
         let issuer_cn = cert
             .issuer()

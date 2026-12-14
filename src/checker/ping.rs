@@ -22,12 +22,15 @@ pub async fn ping_icmp(target: &str, timeout_secs: u64) -> CheckResult {
     let start = Instant::now();
     let host = clean_ping_target(target);
 
-    if host.is_empty() {
+    if host.is_empty()
+        || host.starts_with('-')
+        || host.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
         return CheckResult {
             status_code: None,
             latency_ms: 0,
             is_up: false,
-            error_msg: Some("ICMP target cannot be empty".to_string()),
+            error_msg: Some("ICMP target is invalid or empty".to_string()),
         };
     }
 
@@ -60,6 +63,7 @@ pub async fn ping_icmp(target: &str, timeout_secs: u64) -> CheckResult {
     // Fallback: System ping command execution (supports unprivileged / container environments)
     let fallback_start = Instant::now();
     let mut cmd = tokio::process::Command::new("ping");
+    cmd.kill_on_drop(true);
     cmd.arg("-c").arg("1");
 
     #[cfg(target_os = "macos")]
@@ -68,7 +72,7 @@ pub async fn ping_icmp(target: &str, timeout_secs: u64) -> CheckResult {
     #[cfg(not(target_os = "macos"))]
     cmd.arg("-W").arg(timeout_secs.to_string());
 
-    cmd.arg(&host);
+    cmd.arg("--").arg(&host);
 
     let sys_result = tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output()).await;
     let latency_ms = start.elapsed().as_millis() as i64;

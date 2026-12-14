@@ -47,7 +47,7 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
 
     let login_route = Router::new()
         .route("/login", post(auth::login))
-        .layer(rate_limiter);
+        .layer(rate_limiter.clone());
 
     let auth_routes = Router::new()
         .merge(login_route)
@@ -58,7 +58,7 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
     let public_api = Router::new()
         .merge(public::public_routes())
         .route("/monitors/:id/history", get(logs::public_history))
-        .route("/monitors/:id/details", get(admin::get_monitor_details))
+        .route("/monitors/:id/details", get(admin::get_public_monitor_details))
         .route("/badge/:id", get(public::badge));
 
     // ── Direct /api administrative routes (protected with require_auth) ──
@@ -70,6 +70,8 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
                 .put(admin::update_monitor)
                 .delete(monitors::delete),
         )
+        .route("/admin/monitors/:id/details", get(admin::get_monitor_details))
+        .route("/monitors/:id/details", get(admin::get_monitor_details))
         .route("/monitors/:id/clone", post(admin::clone_monitor))
         .route("/admin/monitors/:id/clone", post(admin::clone_monitor))
         .route(
@@ -122,8 +124,14 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
                 .put(maintenance::update_maintenance)
                 .delete(maintenance::delete_maintenance),
         )
-        .route("/admin/change-password", post(admin::change_password))
-        .route("/change-password", post(admin::change_password))
+        .route(
+            "/admin/change-password",
+            post(admin::change_password).layer(rate_limiter.clone()),
+        )
+        .route(
+            "/change-password",
+            post(admin::change_password).layer(rate_limiter.clone()),
+        )
         .route("/admin/monitors/:id/ping", post(admin::ping_monitor))
         .route("/monitors/:id/ping", post(admin::ping_monitor))
         .route("/admin/monitors/pause-all", post(admin::pause_all_monitors))
@@ -176,6 +184,8 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
                 .put(admin::update_monitor)
                 .delete(monitors::delete),
         )
+        .route("/admin/monitors/:id/details", get(admin::get_monitor_details))
+        .route("/monitors/:id/details", get(admin::get_monitor_details))
         .route("/monitors/:id/clone", post(admin::clone_monitor))
         .route("/admin/monitors/:id/clone", post(admin::clone_monitor))
         .route("/monitors/:id/logs", get(logs::by_monitor))
@@ -229,8 +239,14 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
                 .put(maintenance::update_maintenance)
                 .delete(maintenance::delete_maintenance),
         )
-        .route("/admin/change-password", post(admin::change_password))
-        .route("/change-password", post(admin::change_password))
+        .route(
+            "/admin/change-password",
+            post(admin::change_password).layer(rate_limiter.clone()),
+        )
+        .route(
+            "/change-password",
+            post(admin::change_password).layer(rate_limiter.clone()),
+        )
         .route("/admin/monitors/:id/ping", post(admin::ping_monitor))
         .route("/monitors/:id/ping", post(admin::ping_monitor))
         .route("/admin/monitors/pause-all", post(admin::pause_all_monitors))
@@ -279,16 +295,12 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .nest("/auth", auth_routes.clone())
         .nest("/public", public_api.clone())
         .route("/badge/:id", get(public::badge))
-        .route("/admin/monitors/:id/details", get(admin::get_monitor_details))
-        .route("/monitors/:id/details", get(admin::get_monitor_details))
         .merge(api_direct_protected);
 
     let v1_combined = Router::new()
         .nest("/auth", auth_routes)
         .nest("/public", public_api)
         .route("/badge/:id", get(public::badge))
-        .route("/admin/monitors/:id/details", get(admin::get_monitor_details))
-        .route("/monitors/:id/details", get(admin::get_monitor_details))
         .merge(admin_v1_protected);
 
     Router::new()

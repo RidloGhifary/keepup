@@ -15,6 +15,8 @@ pub struct Config {
     pub jwt_secret: String,
     /// Days to retain check telemetry logs before automated background purge (default: 90).
     pub data_retention_days: u32,
+    /// Whether monitors/webhooks may target private/loopback IPs (default: false).
+    pub allow_private_targets: bool,
 }
 
 impl Config {
@@ -49,6 +51,9 @@ impl Config {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(90);
+        let allow_private_targets = env::var("ALLOW_PRIVATE_TARGETS")
+            .map(|v| v == "true" || v == "1")
+            .unwrap_or(false);
 
         Self {
             port,
@@ -57,6 +62,7 @@ impl Config {
             admin_password,
             jwt_secret,
             data_retention_days,
+            allow_private_targets,
         }
     }
 }
